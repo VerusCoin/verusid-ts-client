@@ -321,6 +321,30 @@ describe("public identity registration builders", () => {
     expect(second.quote.registrationOffer).toBe("200000000");
   });
 
+  test("reports a missing parent currency through batched name resolution", async () => {
+    const h = harness(1);
+    const error = {
+      code: -8,
+      message: "Invalid currency or currency not found",
+    };
+    h.client.interface.requestMany = async (requests: ApiRequest[]) =>
+      Promise.all(
+        requests.map((request) =>
+          request.cmd === "getcurrency" && request.getParams()[0] === TOKEN
+            ? Promise.resolve({ error } as any)
+            : h.client.interface.request(request)
+        )
+      );
+
+    await expect(
+      h.client.resolveIdentityRegistration(h.request)
+    ).rejects.toMatchObject({
+      code: "RPC_ERROR",
+      message: "getcurrency parent: Invalid currency or currency not found",
+      details: error,
+    });
+  });
+
   test("prepares the same commitment through batch transport and rechecks spent funding on the next build", async () => {
     const single = harness();
     const batched = harness();

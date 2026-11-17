@@ -79,7 +79,8 @@ function validateBatch(responses: unknown, count: number): Response[] {
         !response ||
         typeof response !== "object" ||
         Array.isArray(response) ||
-        !Object.prototype.hasOwnProperty.call(response, "result") ||
+        (response.error == null &&
+          !Object.prototype.hasOwnProperty.call(response, "result")) ||
         (response.error != null &&
           (typeof response.error !== "object" ||
             typeof response.error.code !== "number" ||

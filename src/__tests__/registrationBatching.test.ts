@@ -154,13 +154,50 @@ describe("registration batch reads", () => {
     ["missing one result", [ok({ blocks: 100 })]],
     ["extra result", [ok({}), ok({}), ok({})]],
     ["invalid result envelope", [ok({ blocks: 100 }), null]],
+    ["whole-batch error", { error: { code: -8, message: "RPC failed" } }],
+    ["empty envelope", [ok({ blocks: 100 }), {}]],
+    ["null error without result", [ok({ blocks: 100 }), { error: null }]],
+    ["non-object error", [ok({ blocks: 100 }), { error: "RPC failed" }]],
+    [
+      "missing error code",
+      [ok({ blocks: 100 }), { error: { message: "RPC failed" } }],
+    ],
+    ["missing error message", [ok({ blocks: 100 }), { error: { code: -8 } }]],
+    [
+      "string error code",
+      [ok({ blocks: 100 }), { error: { code: "-8", message: "RPC failed" } }],
+    ],
+    [
+      "non-string error message",
+      [ok({ blocks: 100 }), { error: { code: -8, message: 42 } }],
+    ],
   ])("rejects a malformed batch with %s", async (_, response) => {
     const h = fixture();
     h.requestMany.mockResolvedValue(response as any);
 
     await expect(
       assertRegistrationSnapshot(h.batched, snapshot)
-    ).rejects.toThrow();
+    ).rejects.toMatchObject({ code: "INVALID_RPC_RESPONSE" });
+  });
+
+  test("preserves error-only envelopes and successful siblings in request order", async () => {
+    const h = fixture();
+    const error = {
+      code: -8,
+      message: "Invalid currency or currency not found",
+      data: { currency: SYSTEM },
+    };
+    const envelopes = [ok({ blocks: 100 }), { error }, ok(null)];
+    h.requestMany.mockResolvedValueOnce(envelopes as any);
+
+    const responses = await registrationReadMany(h.batched, [
+      ["getInfo"],
+      ["getCurrency", SYSTEM],
+      ["getTxOut", h.source.input.txid, 0, true],
+    ]);
+
+    expect(responses).toEqual(envelopes);
+    expect(responses[1].error).toBe(error);
   });
 
   test("splits large read groups into sequential batches of at most twenty", async () => {
@@ -483,18 +520,30 @@ describe("registration read reuse", () => {
     expect(h.calls.getCurrency).toHaveBeenCalledTimes(2);
   });
 
-  test("does not retain failed currency lookups", async () => {
-    const h = fixture();
-    h.calls.getCurrency.mockResolvedValueOnce({
-      result: null,
-      error: { code: -5, message: "Currency not found" },
-    } as any);
-    const scoped = createRegistrationRpc(h.rpc);
+  test.each([
+    [false, false],
+    [false, true],
+    [true, false],
+    [true, true],
+  ])(
+    "does not retain failed currency lookups (batched: %s, result field: %s)",
+    async (batched, hasResult) => {
+      const h = fixture();
+      const error = {
+        code: -8,
+        message: "Invalid currency or currency not found",
+      };
+      h.calls.getCurrency.mockResolvedValueOnce({
+        ...(hasResult ? { result: null } : {}),
+        error,
+      } as any);
+      const scoped = createRegistrationRpc(batched ? h.batched : h.rpc);
 
-    expect((await scoped.getCurrency(SYSTEM)).error).toBeTruthy();
-    expect((await scoped.getCurrency(SYSTEM)).error).toBeNull();
-    expect(h.calls.getCurrency).toHaveBeenCalledTimes(2);
-  });
+      expect((await scoped.getCurrency(SYSTEM)).error).toEqual(error);
+      expect((await scoped.getCurrency(SYSTEM)).error).toBeNull();
+      expect(h.calls.getCurrency).toHaveBeenCalledTimes(2);
+    }
+  );
 
   test("does not retain rejected currency requests", async () => {
     const h = fixture();
