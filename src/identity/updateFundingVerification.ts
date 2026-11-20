@@ -8,7 +8,10 @@ import {
   validateIdentityLockTransition,
   validateIdentityLocksWithoutHeight,
 } from "./identityLocks";
-import { validateIdentityUpdateTransactionSize } from "./updateLimits";
+import {
+  MIN_IDENTITY_UPDATE_COUNT,
+  validateIdentityUpdateTransactionSize,
+} from "./updateLimits";
 import {
   EVALS,
   Identity,
@@ -50,7 +53,7 @@ export interface IdentityUpdateSigningInput {
 }
 
 /** Construction request; the verified source transactions are supplied separately. */
-export interface IdentityUpdateFundingRequest {
+interface IdentityUpdateFundingValues {
   txHex: string;
   unfundedTxHex: string;
   systemId: string;
@@ -61,8 +64,23 @@ export interface IdentityUpdateFundingRequest {
   fees: { [currency: string]: string };
   explicitFees: { [currency: string]: string };
   maxFee: string;
+}
 
-  identity: { txid: string; outputIndex: number; identityAddress: string };
+export interface IdentityUpdateOutpoint {
+  txid: string;
+  outputIndex: number;
+  identityAddress: string;
+}
+
+export interface IdentityUpdateFundingRequest
+  extends IdentityUpdateFundingValues {
+  identity: IdentityUpdateOutpoint;
+}
+
+/** Every existing definition spent by one atomic update. */
+export interface IdentityUpdatesFundingRequest
+  extends IdentityUpdateFundingValues {
+  identities: IdentityUpdateOutpoint[];
 }
 
 /**
@@ -80,6 +98,15 @@ export interface IdentityUpdateFundingApproval
   }>;
 }
 
+export interface IdentityUpdatesFundingApproval
+  extends IdentityUpdatesFundingRequest {
+  prevouts: IdentityUpdateFundingApproval["prevouts"];
+}
+
+export type AnyIdentityUpdateFundingApproval =
+  | IdentityUpdateFundingApproval
+  | IdentityUpdatesFundingApproval;
+
 /** Complete update intent, separate from the retained transaction and prevouts. */
 interface UpdateApproval extends FundingApproval {
   // The template already contains the exact approved outputs and header.
@@ -89,7 +116,7 @@ interface UpdateApproval extends FundingApproval {
   fees: Record<string, string>;
   explicitFees: Record<string, string>;
   maxFee: string;
-  identity: FundingOutpoint & { identityAddress: string };
+  identities: Array<FundingOutpoint & { identityAddress: string }>;
 }
 
 /**
@@ -197,8 +224,10 @@ export function verifyIdentityDefinitionOutput(
     validateIdentityDefinition(decoded);
     const smart = parseScript(SmartTransactionScript, output.script);
     requireCondition(
-      smart.paramsOptCC.toChunk().length + 1 +
-        smart.masterOptCC.toChunk().length < 6000,
+      smart.paramsOptCC.toChunk().length +
+        1 +
+        smart.masterOptCC.toChunk().length <
+        6000,
       "Identity definition condition exceeds the daemon size limit."
     );
   }
@@ -263,7 +292,7 @@ function fundingOutput(
 function approvedOutput(
   output: Output,
   systemID: string,
-  identityAddress: string
+  identityAddresses: ReadonlySet<string>
 ): { values: Amounts; fees: Amounts; identity: boolean; evidence?: boolean } {
   let smart: SmartTransactionScript | undefined;
 
@@ -276,6 +305,13 @@ function approvedOutput(
   const fees: Amounts = new Map();
 
   if (smart?.paramsOptCC.evalCode.eqn(EVALS.EVAL_IDENTITY_PRIMARY)) {
+    const identityAddress = parseScript(IdentityScript, output.script)
+      .getIdentity()
+      .getIdentityAddress();
+    requireCondition(
+      identityAddresses.has(identityAddress),
+      "Unapproved identity definition output."
+    );
     return {
       values: verifyIdentityDefinitionOutput(output, identityAddress, true),
       fees,
@@ -354,7 +390,11 @@ function approvedOutput(
     return { values, fees, identity: false };
   }
 
-  return { values: ordinaryOutput(output, systemID, undefined, true), fees, identity: false };
+  return {
+    values: ordinaryOutput(output, systemID, undefined, true),
+    fees,
+    identity: false,
+  };
 }
 
 function verify(
@@ -367,7 +407,30 @@ function verify(
 ): true {
   validAddress(approval.systemID, true);
   validAddress(approval.changeAddress);
-  validAddress(approval.identity.identityAddress, true);
+  const identitiesByOutpoint = new Map<
+    string,
+    UpdateApproval["identities"][number]
+  >();
+  const identityAddresses = new Set<string>();
+  for (const identity of approval.identities) {
+    validAddress(identity.identityAddress, true);
+    requireCondition(
+      typeof identity.txid === "string" &&
+        /^[0-9a-f]{64}$/.test(identity.txid) &&
+        Number.isSafeInteger(identity.vout) &&
+        identity.vout >= 0 &&
+        identity.vout <= 0xffffffff,
+      "Invalid approved identity outpoint."
+    );
+    const outpoint = `${identity.txid}:${identity.vout}`;
+    requireCondition(
+      !identitiesByOutpoint.has(outpoint) &&
+        !identityAddresses.has(identity.identityAddress),
+      "Duplicate approved identity or definition outpoint."
+    );
+    identitiesByOutpoint.set(outpoint, identity);
+    identityAddresses.add(identity.identityAddress);
+  }
 
   // The cap covers total native fees, including explicit transfer fees.
   const fees = amountMap(approval.fees, "Invalid fee amounts.");
@@ -389,7 +452,7 @@ function verify(
     "Identity funding approval must be unsigned."
   );
   requireCondition(
-    candidate.ins.length > 1,
+    candidate.ins.length > approval.identities.length,
     "Missing or unexpected identity funding input."
   );
 
@@ -412,8 +475,7 @@ function verify(
     })),
   });
   const incoming: Amounts = new Map();
-  let identityCount = 0;
-  let sourceIdentity: Identity | undefined;
+  const sourceIdentities = new Map<string, Identity>();
 
   prevouts.forEach((prevout, index) => {
     const { txid, vout, output } = prevout;
@@ -430,18 +492,21 @@ function verify(
       );
     }
 
-    if (txid === approval.identity.txid && vout === approval.identity.vout) {
-      identityCount++;
-      verifyIdentityDefinitionOutput(output, approval.identity.identityAddress);
-      sourceIdentity = parseScript(IdentityScript, output.script).getIdentity();
+    const approvedIdentity = identitiesByOutpoint.get(`${txid}:${vout}`);
+    if (approvedIdentity) {
+      verifyIdentityDefinitionOutput(output, approvedIdentity.identityAddress);
+      sourceIdentities.set(
+        approvedIdentity.identityAddress,
+        parseScript(IdentityScript, output.script).getIdentity()
+      );
     } else {
       add(incoming, fundingOutput(output, approval.systemID, prevout.address));
     }
   });
 
   requireCondition(
-    identityCount === 1,
-    "Identity update must spend exactly its approved identity definition."
+    sourceIdentities.size === approval.identities.length,
+    "Identity update must spend exactly its approved identity definitions."
   );
 
   // Preserve planned outputs in order, and evidence at its exact indexes so
@@ -449,8 +514,7 @@ function verify(
   const outgoing: Amounts = new Map();
   const actualExplicitFees: Amounts = new Map();
   let plannedIndex = 0;
-  let identityOutputs = 0;
-  let resultingIdentity: Identity | undefined;
+  const resultingIdentities = new Map<string, Identity>();
   const onlyApproved = candidate.clone();
   onlyApproved.ins = [];
   onlyApproved.outs = [];
@@ -465,7 +529,7 @@ function verify(
       const decoded = approvedOutput(
         output,
         approval.systemID,
-        approval.identity.identityAddress
+        identityAddresses
       );
       requireCondition(
         !decoded.evidence || outputIndex === plannedIndex,
@@ -475,8 +539,16 @@ function verify(
       plannedIndex++;
       onlyApproved.outs.push(output);
       if (decoded.identity) {
-        identityOutputs++;
-        resultingIdentity = parseScript(IdentityScript, output.script).getIdentity();
+        const identity = parseScript(
+          IdentityScript,
+          output.script
+        ).getIdentity();
+        const identityAddress = identity.getIdentityAddress();
+        requireCondition(
+          !resultingIdentities.has(identityAddress),
+          "Duplicate identity definition output."
+        );
+        resultingIdentities.set(identityAddress, identity);
       }
       add(outgoing, decoded.values);
       add(actualExplicitFees, decoded.fees);
@@ -489,22 +561,42 @@ function verify(
   }
 
   // Removing funding inputs and change must recover the original template,
-  // including its transaction header and exactly one identity output.
+  // including its transaction header and one output for every approved identity.
   requireCondition(
-    identityOutputs === 1 &&
+    resultingIdentities.size === approval.identities.length &&
       plannedIndex === unfunded.outs.length &&
       onlyApproved.toHex() === unfunded.toHex(),
     "Identity funding changed its approved outputs or transaction header."
   );
   // A receipt is not evidence of current height. Use independently trusted
   // context, or prove the transition valid throughout its possible lifetime.
-  validateIdentityUpdateTransitionInvariants(sourceIdentity!, resultingIdentity!);
   if (lockContext !== undefined) {
-    requireCondition(lockContext.chainId === approval.systemID,
-      "Identity lock context does not match the approved chain.");
-    validateIdentityLockTransition(sourceIdentity!, resultingIdentity!, lockContext, unfunded.expiryHeight);
-  } else {
-    validateIdentityLocksWithoutHeight(sourceIdentity!, resultingIdentity!, approval.systemID, unfunded.expiryHeight);
+    requireCondition(
+      lockContext.chainId === approval.systemID,
+      "Identity lock context does not match the approved chain."
+    );
+  }
+  for (const [identityAddress, sourceIdentity] of sourceIdentities) {
+    const resultingIdentity = resultingIdentities.get(identityAddress)!;
+    validateIdentityUpdateTransitionInvariants(
+      sourceIdentity,
+      resultingIdentity
+    );
+    if (lockContext !== undefined) {
+      validateIdentityLockTransition(
+        sourceIdentity,
+        resultingIdentity,
+        lockContext,
+        unfunded.expiryHeight
+      );
+    } else {
+      validateIdentityLocksWithoutHeight(
+        sourceIdentity,
+        resultingIdentity,
+        approval.systemID,
+        unfunded.expiryHeight
+      );
+    }
   }
 
   sameAmounts(
@@ -537,7 +629,7 @@ function verify(
 
 /** Normalize the existing public receipt once at the verification boundary. */
 function verifyFundingApproval(
-  receipt: IdentityUpdateFundingApproval,
+  receipt: AnyIdentityUpdateFundingApproval,
   candidateHex: string,
   signingInputs?: IdentityUpdateSigningInput[],
   trustedInputs?: IdentityUpdateSigningInput[],
@@ -550,6 +642,25 @@ function verifyFundingApproval(
   requireCondition(
     Array.isArray(receipt.prevouts),
     "Missing or unexpected identity funding input."
+  );
+  // Keep existing persisted single-identity receipts unchanged. Batch receipts
+  // carry only the plural field, so no caller can accidentally verify a subset.
+  const hasSingle = "identity" in receipt;
+  const hasBatch = "identities" in receipt;
+  requireCondition(
+    hasSingle !== hasBatch,
+    "Ambiguous or missing approved identities."
+  );
+  const identities = hasSingle
+    ? [(receipt as IdentityUpdateFundingApproval).identity]
+    : (receipt as IdentityUpdatesFundingApproval).identities;
+  requireCondition(
+    Array.isArray(identities) && identities.length >= MIN_IDENTITY_UPDATE_COUNT,
+    "Missing approved identity definitions."
+  );
+  requireCondition(
+    identities.every((identity) => identity && typeof identity === "object"),
+    "Invalid approved identity definition."
   );
 
   const funded: PreparedFundingTransaction = {
@@ -569,14 +680,21 @@ function verifyFundingApproval(
     fees: receipt.fees,
     explicitFees: receipt.explicitFees,
     maxFee: receipt.maxFee,
-    identity: {
-      txid: receipt.identity.txid,
-      vout: receipt.identity.outputIndex,
-      identityAddress: receipt.identity.identityAddress,
-    },
+    identities: identities.map((identity) => ({
+      txid: identity.txid,
+      vout: identity.outputIndex,
+      identityAddress: identity.identityAddress,
+    })),
   };
 
-  return verify(funded, approval, candidateHex, signingInputs, trustedInputs, lockContext);
+  return verify(
+    funded,
+    approval,
+    candidateHex,
+    signingInputs,
+    trustedInputs,
+    lockContext
+  );
 }
 
 /**
@@ -587,12 +705,18 @@ function verifyFundingApproval(
  * Never obtain this context from the untrusted receipt or transaction expiry.
  */
 export function verifyIdentityUpdateFunding(
-  approval: IdentityUpdateFundingApproval,
+  approval: AnyIdentityUpdateFundingApproval,
   candidateHex = approval.txHex,
   signingInputs?: IdentityUpdateSigningInput[],
   lockContext?: IdentityLockContext
 ): true {
-  return verifyFundingApproval(approval, candidateHex, signingInputs, undefined, lockContext);
+  return verifyFundingApproval(
+    approval,
+    candidateHex,
+    signingInputs,
+    undefined,
+    lockContext
+  );
 }
 
 function freeze<T>(value: T): T {
@@ -612,10 +736,22 @@ export function createIdentityUpdateFundingApproval(
   inputs: IdentityUpdateSigningInput[],
   allowUnverifiedPrevouts: boolean,
   lockContext?: IdentityLockContext
-): IdentityUpdateFundingApproval | undefined {
+): IdentityUpdateFundingApproval | undefined;
+export function createIdentityUpdateFundingApproval(
+  request: IdentityUpdatesFundingRequest,
+  inputs: IdentityUpdateSigningInput[],
+  allowUnverifiedPrevouts: false,
+  lockContext?: IdentityLockContext
+): IdentityUpdatesFundingApproval;
+export function createIdentityUpdateFundingApproval(
+  request: IdentityUpdateFundingRequest | IdentityUpdatesFundingRequest,
+  inputs: IdentityUpdateSigningInput[],
+  allowUnverifiedPrevouts: boolean,
+  lockContext?: IdentityLockContext
+): AnyIdentityUpdateFundingApproval | undefined {
   assertUnverifiedPrevoutsAllowed(allowUnverifiedPrevouts);
 
-  const approval: IdentityUpdateFundingApproval = {
+  const approval: AnyIdentityUpdateFundingApproval = {
     ...request,
     prevouts: inputs.map((input) => ({
       txid: input.txid,

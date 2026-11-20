@@ -9,29 +9,10 @@ import {
 } from "verus-typescript-primitives";
 import { GenericEnvelope } from "verus-typescript-primitives/dist/vdxf/classes/envelope/GenericEnvelope";
 import {
-  IdentityRevision as AuthorizationIdentityRevision,
-  normalizeIdentityKeyID,
-  validateIdentityRevision as validateAuthorizationIdentity,
+  IdentityRevision,
+  validateIdentityRevision,
 } from "../identity/identityAuthority";
 import { recoverIdentitySignatureSigners } from "../identity/signatures";
-
-// Preserve the first authorization API while exposing the underlying identity
-// helpers from their general-purpose module.
-export {
-  validateIdentityRevision as validateAuthorizationIdentity,
-  loadIdentityRevision as loadAuthorizationIdentity,
-  loadIdentityRevisionAtOutpoint as loadOriginalAuthorizationIdentity,
-} from "../identity/identityAuthority";
-
-/** Preserve the original unary callback contract for existing Array.map callers. */
-export const normalizeAuthorizationKeyID = (primary: string): string =>
-  normalizeIdentityKeyID(primary);
-export type {
-  IdentityBinding as AuthorizationIdentityBinding,
-  IdentitySource as AuthorizationIdentitySource,
-  IdentityRevisionReference as AuthorizationOriginalRevision,
-  IdentityRevision as AuthorizationIdentityRevision,
-} from "../identity/identityAuthority";
 
 export interface AuthorizationSignerEvidence {
   signedHeight: number;
@@ -50,9 +31,9 @@ export interface AuthorizationSignerEvidence {
  */
 export function inspectAuthorizationSigners(
   envelope: GenericEnvelope,
-  signedIdentity: AuthorizationIdentityRevision,
-  currentIdentity: AuthorizationIdentityRevision,
-  originalIdentity?: AuthorizationIdentityRevision
+  signedIdentity: IdentityRevision,
+  currentIdentity: IdentityRevision,
+  originalIdentity?: IdentityRevision
 ): AuthorizationSignerEvidence {
   if (!envelope.isSigned() || !envelope.signature?.signatureAsVch?.length) {
     throw new Error("Authorization requires a signed envelope.");
@@ -110,10 +91,10 @@ export function inspectAuthorizationSigners(
     );
   }
 
-  const signedPolicy = validateAuthorizationIdentity(signedIdentity, binding);
-  const currentPolicy = validateAuthorizationIdentity(currentIdentity, binding);
+  const signedPolicy = validateIdentityRevision(signedIdentity, binding);
+  const currentPolicy = validateIdentityRevision(currentIdentity, binding);
   const originalPolicy = originalIdentity
-    ? validateAuthorizationIdentity(originalIdentity, binding)
+    ? validateIdentityRevision(originalIdentity, binding)
     : currentPolicy;
 
   const signature = new IdentitySignature(networks.verus);

@@ -109,14 +109,14 @@ import {
 import { verifyIdentityRegistrationFunding } from "./identity/registrationFundingVerification";
 import { RegistrationError } from "./identity/registrationPolicy";
 import { IdentityLockContext } from "./identity/identityLocks";
-import { IdentityUpdateFundingApproval, createIdentityUpdateFundingApproval, defaultIdentityUpdateFeeCap, identityUpdateFeeCap, verifyIdentityUpdateFunding, verifyIdentityDefinitionOutput } from "./identity/updateFundingVerification";
-import { transaction as fundingTransaction, validAddress } from "./identity/fundingPrimitives";
+import { AnyIdentityUpdateFundingApproval, IdentityUpdateFundingApproval, IdentityUpdatesFundingApproval, createIdentityUpdateFundingApproval, defaultIdentityUpdateFeeCap, identityUpdateFeeCap, verifyIdentityUpdateFunding, verifyIdentityDefinitionOutput } from "./identity/updateFundingVerification";
+import { amount as fundingAmount, nativeAmount, transaction as fundingTransaction, validAddress } from "./identity/fundingPrimitives";
 import { assertUnverifiedPrevoutsAllowed, verifyTransparentTransaction } from "./identity/fundingVerification";
 import { IdentityUpdateDataDecryptor, verifyIdentityUpdateData } from "./identity/updateDataVerification";
 import { LocalIdentityUploadCrypto, buildLocalIdentityUpdateData, captureLocalIdentityUploadCrypto, validateLocalIdentityUploadRequest } from "./identity/localUpdateData";
 import { applyLocalIdentityUpdate, LocalIdentityUpdateResult, validateSupportedIdentityUpdateState } from "./identity/localIdentityUpdate";
 import { validateFullIdentityUpdate } from "./identity/fullIdentityUpdateValidation";
-import { MAX_IDENTITY_UPDATE_EXPIRY_DELTA, MIN_IDENTITY_UPDATE_EXPIRY_DELTA, validateIdentityUpdateTransactionSize } from "./identity/updateLimits";
+import { MAX_IDENTITY_UPDATE_EXPIRY_DELTA, MIN_IDENTITY_UPDATE_COUNT, MIN_IDENTITY_UPDATE_EXPIRY_DELTA, validateIdentityUpdateTransactionSize } from "./identity/updateLimits";
 import { snapshotRequestValue } from "./utils/requestSnapshot";
 import {
   dropEmptyIdentityContent,
@@ -221,6 +221,42 @@ export type IdentityUpdateTransactionResult = {
   fundingApproval?: IdentityUpdateFundingApproval;
 }
 
+export type IdentityUpdateBatchEntry = {
+  /** Build final state from the identity decoded from rawIdentityTransaction. */
+  identity: Identity | IdentityUpdateRequestDetails;
+  rawIdentityTransaction: string;
+  identityTransactionHeight: number;
+};
+
+export type IdentityUpdatesTransactionOptions = Pick<
+  IdentityUpdateCurrencyTransferOptions,
+  | "chainIAddr"
+  | "maxFee"
+  | "fundRawTransactionResult"
+  | "currentHeight"
+  | "parseVdxfObjects"
+  | "isTestnet"
+> & {
+  currencyTransferOutputs?: CurrencyTransferOutput[];
+  /** Spend every provided ordinary native input, returning the remainder as change. */
+  useAllFundingInputs?: boolean;
+  /**
+   * Exact atomic fee for local all-input funding. If omitted, the existing
+   * size-aware default allowance is deliberately selected as the fee. This is
+   * local fee policy, not an RPC quote; maxFee remains only an upper bound.
+   */
+  nativeFee?: string;
+};
+
+export type IdentityUpdatesTransactionResult = {
+  hex: string;
+  utxos: AddressUtxos;
+  /** Actual output indexes in the funded transaction, including any change. */
+  identities: Array<{ identity: Identity; vout: number }>;
+  deltas: Map<string, BigNumber>;
+  fundingApproval: IdentityUpdatesFundingApproval;
+};
+
 type PreparedIdentityUpdateTransaction = {
   height: number;
   expiryHeight: number;
@@ -314,7 +350,7 @@ class VerusIdInterface {
   }
 
   /** Validate funding, approved intent, and complete signatures on every send, including retries. */
-  async sendIdentityRegistrationTransaction(prepared: PreparedIdentityRegistrationTransaction, signedHex: string, expectedChangeAddress = prepared.changeAddress) {
+  async sendIdentityRegistrationTransaction(prepared: PreparedIdentityRegistrationTransaction, signedHex: string, expectedChangeAddress = prepared.changeAddress): ReturnType<VerusdRpcInterface["sendRawTransaction"]> {
     validatePreparedIdentityRegistrationTransaction(prepared, signedHex, expectedChangeAddress);
     const checked = inspectIdentityRegistrationSignatures({
       txHex: signedHex,
@@ -2315,6 +2351,320 @@ class VerusIdInterface {
     }
   }
 
+  /**
+   * Update existing identities atomically, with one verified funding plan.
+   * Inline content is supported; uploads need separately rebased evidence links.
+   * Signing and live authority/UTXO checks remain the caller's responsibility.
+   */
+  async createUpdateIdentitiesTransaction(
+    updates: IdentityUpdateBatchEntry[],
+    changeAddress: string,
+    utxoList: GetAddressUtxosResponse["result"],
+    options: IdentityUpdatesTransactionOptions = {}
+  ): Promise<IdentityUpdatesTransactionResult> {
+    // Capture every requested edit before any RPC or funding callback can run.
+    updates = snapshotRequestValue(updates);
+    options = snapshotRequestValue(options);
+    const utxos = snapshotRequestValue(getUtxos(utxoList));
+    if (!Array.isArray(updates) || updates.length < MIN_IDENTITY_UPDATE_COUNT) {
+      throw new Error(
+        "An atomic identity update requires at least one existing identity."
+      );
+    }
+    validAddress(changeAddress);
+    if (options.maxFee !== undefined) identityUpdateFeeCap(options.maxFee);
+    const supportedOptions = new Set([
+      "chainIAddr",
+      "maxFee",
+      "fundRawTransactionResult",
+      "currentHeight",
+      "parseVdxfObjects",
+      "isTestnet",
+      "currencyTransferOutputs",
+      "useAllFundingInputs",
+      "nativeFee",
+    ]);
+    if (Object.keys(options).some((key) => !supportedOptions.has(key))) {
+      throw new Error(
+        "Unsupported atomic identity update option; uploads and external templates are not supported."
+      );
+    }
+    if (
+      options.useAllFundingInputs !== undefined &&
+      typeof options.useAllFundingInputs !== "boolean"
+    ) {
+      throw new Error("Invalid all-input funding option.");
+    }
+    if (options.nativeFee !== undefined && !options.useAllFundingInputs) {
+      throw new Error("An exact native fee requires local all-input funding.");
+    }
+    if (
+      options.useAllFundingInputs &&
+      (options.fundRawTransactionResult != null ||
+        options.currencyTransferOutputs?.length)
+    ) {
+      throw new Error(
+        "Local all-input funding supports identity updates and native change only."
+      );
+    }
+    for (const update of updates) {
+      if (
+        !update ||
+        !Number.isSafeInteger(update.identityTransactionHeight) ||
+        update.identityTransactionHeight < 1
+      ) {
+        throw new Error(
+          "Atomic updates require confirmed existing identity definitions."
+        );
+      }
+      if (
+        update.identity instanceof IdentityUpdateRequestDetails &&
+        (update.identity.containsSignData() ||
+          update.identity.signDataMap?.size)
+      ) {
+        throw new Error(
+          "Atomic identity updates currently support inline content only."
+        );
+      }
+    }
+
+    const prepared: PreparedIdentityUpdateTransaction[] = [];
+    const identityAddresses = new Set<string>();
+    const identityOutpoints = new Set<string>();
+    for (const update of updates) {
+      const first = prepared[0];
+      const next = await this.prepareIdentityUpdateTransaction(
+        update.identity,
+        update.rawIdentityTransaction,
+        first?.height ?? options.currentHeight,
+        undefined,
+        options.parseVdxfObjects ?? true,
+        options.isTestnet ?? false,
+        undefined,
+        undefined,
+        first?.chainId ?? options.chainIAddr
+      );
+      if (
+        (first && next.expiryHeight !== first.expiryHeight) ||
+        update.identityTransactionHeight > next.height
+      ) {
+        throw new Error(
+          "Atomic identity updates require one current height and expiry."
+        );
+      }
+      if (next.identityOnOutput.systemId.toAddress() !== next.chainId) {
+        throw new Error(
+          "Atomic identity updates must belong to the configured system."
+        );
+      }
+      const outpoint = `${next.identityTransaction.getId()}:${next.vout}`;
+      if (
+        identityAddresses.has(next.identityAddress) ||
+        identityOutpoints.has(outpoint)
+      ) {
+        throw new Error(
+          "Duplicate identity or definition outpoint in atomic update."
+        );
+      }
+      identityAddresses.add(next.identityAddress);
+      identityOutpoints.add(outpoint);
+      prepared.push(next);
+    }
+
+    const { chainId, height, expiryHeight } = prepared[0];
+    let unfundedTxHex = prepared[0].unfundedTxHex;
+    for (const next of prepared.slice(1)) {
+      unfundedTxHex = VerusIdInterface.combineUnfundedTransactions(
+        unfundedTxHex,
+        next.unfundedTxHex
+      );
+    }
+    const transfers = options.currencyTransferOutputs ?? [];
+    if (transfers.length) {
+      unfundedTxHex = VerusIdInterface.combineUnfundedTransactions(
+        unfundedTxHex,
+        VerusIdInterface.createUnfundedCurrencyTransferTransaction(
+          chainId,
+          transfers,
+          expiryHeight
+        )
+      );
+    }
+    validateIdentityUpdateTransactionSize(unfundedTxHex);
+    const explicitFees =
+      VerusIdInterface.getExpectedFeesFromCurrencyTransferOutputs(
+        transfers,
+        chainId
+      );
+    const defaultFee = defaultIdentityUpdateFeeCap(
+      unfundedTxHex,
+      (explicitFees.get(chainId) || new BigNumber(0)).toFixed(0)
+    );
+    const feeLimit = options.maxFee ?? defaultFee;
+
+    // Identities authorize their own transitions and never contribute a balance.
+    // Only the ordinary funding inputs are passed to the funding provider.
+    if (
+      utxos.some((input) =>
+        identityOutpoints.has(`${input.txid}:${input.outputIndex}`)
+      )
+    ) {
+      throw new Error(
+        "Identity definition inputs cannot also be funding candidates."
+      );
+    }
+    let fundedTxHex = options.fundRawTransactionResult?.hex;
+    let localFundingInputs: AddressUtxos | undefined;
+    if (options.useAllFundingInputs) {
+      if (!utxos.length)
+        throw new Error(
+          "Local all-input funding requires native funding inputs."
+        );
+      const local = fundingTransaction(unfundedTxHex);
+      for (const input of utxos) {
+        local.addInput(
+          Buffer.from(input.txid, "hex").reverse(),
+          input.outputIndex
+        );
+      }
+      // Resolve every amount and script from its real previous transaction.
+      // Never sweep a reported balance or use the caller's cap as the fee.
+      localFundingInputs = await this.getVerifiedFundingUtxosFromTransaction(
+        local.toHex(),
+        utxos,
+        false
+      );
+      let total = new BigNumber(0);
+      for (const input of localFundingInputs) {
+        const keyAddress = KeyID.fromAddress(input.address).toAddress();
+        if (
+          !Buffer.from(input.script, "hex").equals(
+            address.toOutputScript(keyAddress, networks.verus)
+          )
+        ) {
+          throw new Error(
+            "Local all-input funding requires ordinary native address outputs; reserve inputs are unsupported."
+          );
+        }
+        total = total.plus(nativeAmount(input.satoshis));
+      }
+      nativeAmount(total.toNumber());
+      const selectedFee =
+        options.nativeFee === undefined
+          ? fundingAmount(identityUpdateFeeCap(defaultFee))
+          : fundingAmount(options.nativeFee);
+      if (selectedFee.gt(fundingAmount(identityUpdateFeeCap(feeLimit)))) {
+        throw new Error(
+          "Locally selected native fee exceeds the approved cap."
+        );
+      }
+      const change = total.minus(selectedFee);
+      if (change.isNegative())
+        throw new Error("Insufficient native balance for the selected fee.");
+      if (change.gt(0)) {
+        local.outs.push({
+          value: nativeAmount(change.toNumber()).toNumber(),
+          script: address.toOutputScript(changeAddress, networks.verus),
+        });
+      }
+      fundedTxHex = local.toHex();
+    } else if (fundedTxHex === undefined) {
+      const funded = await this.interface.fundRawTransaction(
+        unfundedTxHex,
+        utxos.map((input) => ({
+          txid: input.txid,
+          voutnum: input.outputIndex,
+        })),
+        changeAddress
+      );
+      if (funded.error) throw new Error("Couldn't fund raw transaction");
+      fundedTxHex = funded.result.hex;
+    }
+    if (typeof fundedTxHex !== "string")
+      throw new Error("Missing funded transaction bytes.");
+    validateIdentityUpdateTransactionSize(fundedTxHex);
+    const verifiedInputs =
+      localFundingInputs ??
+      (await this.getVerifiedFundingUtxosFromTransaction(
+        fundedTxHex,
+        utxos,
+        false
+      ));
+    const validation: FundedCurrencyValidation = validateFundedCurrencyTransfer(
+      chainId,
+      fundedTxHex,
+      unfundedTxHex,
+      changeAddress,
+      networks.verus,
+      verifiedInputs
+    );
+    if (!validation.valid) throw new Error(validation.message);
+    VerusIdInterface.validateCurrencyTransferSent(
+      validation,
+      VerusIdInterface.getExpectedSentFromCurrencyTransferOutputs(transfers)
+    );
+    VerusIdInterface.validateFees(validation, explicitFees, chainId, feeLimit);
+    const deltas: Map<string, BigNumber> = new Map();
+    VerusIdInterface.addValidationFeesToDeltas(validation, deltas);
+    VerusIdInterface.addValidationSentToDeltas(validation, deltas);
+
+    let completedTxHex = fundedTxHex;
+    for (const [index, next] of prepared.entries()) {
+      // Reuse the checked single-input append operation for every definition.
+      completedTxHex = VerusIdInterface.completeIdentityUpdateTransaction(
+        completedTxHex,
+        verifiedInputs,
+        next.identityTransaction,
+        next.vout
+      );
+      verifiedInputs.push(
+        VerusIdInterface.getIdentityDefinitionUtxo(
+          next.identityAddress,
+          next.identityTransaction,
+          next.vout,
+          updates[index].identityTransactionHeight
+        )
+      );
+    }
+    const fundingApproval = createIdentityUpdateFundingApproval(
+      {
+        txHex: completedTxHex,
+        unfundedTxHex,
+        systemId: chainId,
+        changeAddress,
+        nativeFee: validation.fees?.[chainId] || "0",
+        fees: { ...validation.fees },
+        explicitFees: Object.fromEntries(
+          [...explicitFees].map(([id, value]) => [id, value.toFixed(0)])
+        ),
+        maxFee: identityUpdateFeeCap(feeLimit),
+        identities: prepared.map((next) => ({
+          txid: next.identityTransaction.getId(),
+          outputIndex: next.vout,
+          identityAddress: next.identityAddress,
+        })),
+      },
+      verifiedInputs,
+      false,
+      { chainId, nextBlockHeight: height + 1 }
+    );
+
+    const completed = fundingTransaction(completedTxHex);
+    return {
+      hex: completedTxHex,
+      utxos: verifiedInputs,
+      deltas,
+      fundingApproval,
+      identities: prepared.map((next) =>
+        VerusIdInterface.getIdentityFromIdTx(
+          completed,
+          next.identityAddress,
+          options.parseVdxfObjects ?? true
+        )
+      ),
+    };
+  }
+
   async createUpdateIdentityWithCurrencyTransferTransaction(
     identity: Identity | IdentityUpdateRequestDetails,
     changeAddress: string,
@@ -2555,7 +2905,7 @@ class VerusIdInterface {
     unsignedTxHex: string,
     inputs: GetAddressUtxosResponse["result"],
     keys: string[][],
-    fundingApproval?: IdentityUpdateFundingApproval,
+    fundingApproval?: AnyIdentityUpdateFundingApproval,
     lockContext?: IdentityLockContext
   ): string {
     validateIdentityUpdateTransactionSize(unsignedTxHex);
@@ -2955,6 +3305,8 @@ class VerusIdInterface {
 
     try {
       const encrypted = retainedResponse.detailsAreEncrypted();
+      // A signed recipient is a confidentiality requirement, not a suggestion.
+      if (retainedRequest.hasEncryptResponseToAddress() && !encrypted) return false;
       if (encrypted && typeof decryptDetails !== "function") return false;
 
       const context = await this.loadAuthorizationSignatureContext(

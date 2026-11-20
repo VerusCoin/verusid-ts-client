@@ -1,12 +1,13 @@
 import { AxiosRequestConfig } from "axios";
 import { GetIdentityResponse, LoginConsentRequest, LoginConsentChallenge, LoginConsentProvisioningRequest, LoginConsentProvisioningChallenge, LoginConsentResponse, LoginConsentDecision, LoginConsentProvisioningDecision, LoginConsentProvisioningResponse, SignedSessionObject, SignedSessionObjectData, VerusPayInvoice, VerusPayInvoiceDetails, Identity, GetAddressUtxosResponse, FundRawTransactionResponse, IdentityUpdateRequestDetails, GenericRequest, GenericRequestInterface, GenericResponse, GenericResponseInterface, DataDescriptor, TransferDestination } from "verus-typescript-primitives";
+import { VerusdRpcInterface } from "verusd-rpc-ts-client";
 import { RegistrationRpc } from "./identity/registrationRpc";
 import BigNumber from "bignumber.js";
 import { APIAuthData, RPCRequestOverride } from "verusd-rpc-ts-client/lib/VerusdRpcInterface";
 import { CreateIdentityRegistrationTransactionRequest, CreateNameReservationTransactionRequest, PreparedIdentityRegistrationTransaction, SignIdentityRegistrationTransactionArgs, MergeIdentityRegistrationTransactionsArgs, ResolveIdentityRegistrationRequest } from "./identity/registration";
 import { InspectIdentityRegistrationSignaturesArgs } from "./identity/registrationSigning";
 import { IdentityLockContext } from "./identity/identityLocks";
-import { IdentityUpdateFundingApproval } from "./identity/updateFundingVerification";
+import { AnyIdentityUpdateFundingApproval, IdentityUpdateFundingApproval, IdentityUpdatesFundingApproval } from "./identity/updateFundingVerification";
 import { IdentityUpdateDataDecryptor } from "./identity/updateDataVerification";
 import { LocalIdentityUploadCrypto } from "./identity/localUpdateData";
 import { AppAuthorizationResponseUser } from "./authorization/handshake";
@@ -67,6 +68,34 @@ export type IdentityUpdateTransactionResult = {
     deltas: Map<string, BigNumber>;
     fundingApproval?: IdentityUpdateFundingApproval;
 };
+export type IdentityUpdateBatchEntry = {
+    /** Build final state from the identity decoded from rawIdentityTransaction. */
+    identity: Identity | IdentityUpdateRequestDetails;
+    rawIdentityTransaction: string;
+    identityTransactionHeight: number;
+};
+export type IdentityUpdatesTransactionOptions = Pick<IdentityUpdateCurrencyTransferOptions, "chainIAddr" | "maxFee" | "fundRawTransactionResult" | "currentHeight" | "parseVdxfObjects" | "isTestnet"> & {
+    currencyTransferOutputs?: CurrencyTransferOutput[];
+    /** Spend every provided ordinary native input, returning the remainder as change. */
+    useAllFundingInputs?: boolean;
+    /**
+     * Exact atomic fee for local all-input funding. If omitted, the existing
+     * size-aware default allowance is deliberately selected as the fee. This is
+     * local fee policy, not an RPC quote; maxFee remains only an upper bound.
+     */
+    nativeFee?: string;
+};
+export type IdentityUpdatesTransactionResult = {
+    hex: string;
+    utxos: AddressUtxos;
+    /** Actual output indexes in the funded transaction, including any change. */
+    identities: Array<{
+        identity: Identity;
+        vout: number;
+    }>;
+    deltas: Map<string, BigNumber>;
+    fundingApproval: IdentityUpdatesFundingApproval;
+};
 declare class VerusIdInterface {
     interface: RegistrationRpc;
     constructor(chain: string, baseURL: string, config?: AxiosRequestConfig, rpcRequestOverride?: RPCRequestOverride, APIAuth?: APIAuthData);
@@ -92,7 +121,7 @@ declare class VerusIdInterface {
     /** Independently account for raw input/output currencies against retained approval. No RPC or signature cache. */
     verifyIdentityRegistrationFunding(prepared: PreparedIdentityRegistrationTransaction, candidateHex?: string, expectedChangeAddress?: string): true;
     /** Validate funding, approved intent, and complete signatures on every send, including retries. */
-    sendIdentityRegistrationTransaction(prepared: PreparedIdentityRegistrationTransaction, signedHex: string, expectedChangeAddress?: string): Promise<import("verusd-rpc-ts-client/lib/types/RpcRequest").RpcRequestResultSuccess<string | import("verus-typescript-primitives/dist/transaction/RawTransaction").RawTransaction, any>>;
+    sendIdentityRegistrationTransaction(prepared: PreparedIdentityRegistrationTransaction, signedHex: string, expectedChangeAddress?: string): ReturnType<VerusdRpcInterface["sendRawTransaction"]>;
     getChainId(): Promise<string>;
     signMessage(iAddrOrIdentity: string, message: string, primaryAddrWif: string, getIdentityResult?: GetIdentityResponse["result"], currentHeight?: number, chainIAddr?: string): Promise<string>;
     signHash(iAddrOrIdentity: string, hash: Buffer, primaryAddrWif: string, getIdentityResult?: GetIdentityResponse["result"], currentHeight?: number, chainIAddr?: string): Promise<string>;
@@ -220,6 +249,12 @@ declare class VerusIdInterface {
     private prepareIdentityUpdateTransaction;
     createUpdateIdentityTransaction(identity: Identity | IdentityUpdateRequestDetails, changeAddress: string, rawIdentityTransaction: string, identityTransactionHeight: number, utxoList?: GetAddressUtxosResponse["result"], chainIAddr?: string, maxFee?: number, fundRawTransactionResult?: FundRawTransactionResponse["result"], currentHeight?: number, updateIdentityTransactionHex?: string, parseVdxfObjects?: boolean, isTestnet?: boolean, // This parameter is only necessary if you pass in an IdentityUpdateRequestDetails
     allowUnverifiedPrevouts?: boolean, decryptData?: IdentityUpdateDataDecryptor, localUploadCrypto?: LocalIdentityUploadCrypto): Promise<IdentityUpdateTransactionResult>;
+    /**
+     * Update existing identities atomically, with one verified funding plan.
+     * Inline content is supported; uploads need separately rebased evidence links.
+     * Signing and live authority/UTXO checks remain the caller's responsibility.
+     */
+    createUpdateIdentitiesTransaction(updates: IdentityUpdateBatchEntry[], changeAddress: string, utxoList: GetAddressUtxosResponse["result"], options?: IdentityUpdatesTransactionOptions): Promise<IdentityUpdatesTransactionResult>;
     createUpdateIdentityWithCurrencyTransferTransaction(identity: Identity | IdentityUpdateRequestDetails, changeAddress: string, rawIdentityTransaction: string, identityTransactionHeight: number, currencyTransferOutputs: CurrencyTransferOutput[], utxoList: GetAddressUtxosResponse["result"], options?: IdentityUpdateCurrencyTransferOptions): Promise<IdentityUpdateTransactionResult>;
     createRevokeIdentityTransaction(_identity: Identity, changeAddress: string, rawIdentityTransaction: string, identityTransactionHeight: number, utxoList?: GetAddressUtxosResponse["result"], chainIAddr?: string, fee?: number, fundRawTransactionResult?: FundRawTransactionResponse["result"], currentHeight?: number, allowUnverifiedPrevouts?: boolean): Promise<IdentityUpdateTransactionResult>;
     createRecoverIdentityTransaction(_identity: Identity, changeAddress: string, rawIdentityTransaction: string, identityTransactionHeight: number, utxoList?: GetAddressUtxosResponse["result"], chainIAddr?: string, fee?: number, fundRawTransactionResult?: FundRawTransactionResponse["result"], currentHeight?: number, allowUnverifiedPrevouts?: boolean): Promise<IdentityUpdateTransactionResult>;
@@ -229,7 +264,7 @@ declare class VerusIdInterface {
      * @param inputs A list of UTXOs that are being used as inputs for the transaction, in the order they appear in the unsigned tx
      * @param keys A list of WIF keys that correspond to the UTXOs in the inputs list, each utxo will be signed with each key in the list at the position of the utxo in the inputs list
      */
-    signUpdateIdentityTransaction(unsignedTxHex: string, inputs: GetAddressUtxosResponse["result"], keys: string[][], fundingApproval?: IdentityUpdateFundingApproval, lockContext?: IdentityLockContext): string;
+    signUpdateIdentityTransaction(unsignedTxHex: string, inputs: GetAddressUtxosResponse["result"], keys: string[][], fundingApproval?: AnyIdentityUpdateFundingApproval, lockContext?: IdentityLockContext): string;
     private createGenericEnvelope;
     private signGenericEnvelope;
     private verifyGenericEnvelope;

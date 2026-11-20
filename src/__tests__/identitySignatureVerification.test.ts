@@ -8,7 +8,6 @@ import {
   VerifiableSignatureData,
 } from "verus-typescript-primitives";
 import VerusIdInterface from "../VerusIdInterface";
-import { normalizeAuthorizationKeyID } from "../authorization/authority";
 import { TEST_ID, VERUSTEST_I_ADDR } from "./fixtures/verusid";
 
 const HEIGHT = 100;
@@ -78,10 +77,7 @@ describe("shared identity signature verification", () => {
     expect(await client.getSignatureInfo("test@", signature, VERUSTEST_I_ADDR)).toMatchObject({ height: HEIGHT });
   });
 
-  test("preserves the original unary normalization helper when passed to Array.map", () => {
-    const addresses = keys.map(key => key.getAddress());
-    expect(addresses.map(normalizeAuthorizationKeyID)).toEqual(addresses.map(address => normalizeAuthorizationKeyID(address)));
-  });
+
 });
 
 describe("shared signature creation-time check", () => {

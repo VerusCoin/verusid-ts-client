@@ -9,7 +9,7 @@ export interface IdentityUpdateSigningInput {
     rawTransaction?: string;
 }
 /** Construction request; the verified source transactions are supplied separately. */
-export interface IdentityUpdateFundingRequest {
+interface IdentityUpdateFundingValues {
     txHex: string;
     unfundedTxHex: string;
     systemId: string;
@@ -23,11 +23,18 @@ export interface IdentityUpdateFundingRequest {
         [currency: string]: string;
     };
     maxFee: string;
-    identity: {
-        txid: string;
-        outputIndex: number;
-        identityAddress: string;
-    };
+}
+export interface IdentityUpdateOutpoint {
+    txid: string;
+    outputIndex: number;
+    identityAddress: string;
+}
+export interface IdentityUpdateFundingRequest extends IdentityUpdateFundingValues {
+    identity: IdentityUpdateOutpoint;
+}
+/** Every existing definition spent by one atomic update. */
+export interface IdentityUpdatesFundingRequest extends IdentityUpdateFundingValues {
+    identities: IdentityUpdateOutpoint[];
 }
 /**
  * Public receipt retained independently from externally supplied bytes.
@@ -42,6 +49,10 @@ export interface IdentityUpdateFundingApproval extends IdentityUpdateFundingRequ
         address?: string;
     }>;
 }
+export interface IdentityUpdatesFundingApproval extends IdentityUpdatesFundingRequest {
+    prevouts: IdentityUpdateFundingApproval["prevouts"];
+}
+export type AnyIdentityUpdateFundingApproval = IdentityUpdateFundingApproval | IdentityUpdatesFundingApproval;
 /**
  * Convert a public coin-denominated cap to atomic units without accepting NaN,
  * infinity, fractions of a satoshi, or unsupported amounts.
@@ -63,9 +74,11 @@ export declare function verifyIdentityDefinitionOutput(output: Output, expectedA
  * without it, the transition must be valid at every nonexpired inclusion height.
  * Never obtain this context from the untrusted receipt or transaction expiry.
  */
-export declare function verifyIdentityUpdateFunding(approval: IdentityUpdateFundingApproval, candidateHex?: string, signingInputs?: IdentityUpdateSigningInput[], lockContext?: IdentityLockContext): true;
+export declare function verifyIdentityUpdateFunding(approval: AnyIdentityUpdateFundingApproval, candidateHex?: string, signingInputs?: IdentityUpdateSigningInput[], lockContext?: IdentityLockContext): true;
 /**
  * Internal construction boundary: verify before freezing the approval.
  * The NODE_ENV=test fixture opt-out never produces a portable approval.
  */
 export declare function createIdentityUpdateFundingApproval(request: IdentityUpdateFundingRequest, inputs: IdentityUpdateSigningInput[], allowUnverifiedPrevouts: boolean, lockContext?: IdentityLockContext): IdentityUpdateFundingApproval | undefined;
+export declare function createIdentityUpdateFundingApproval(request: IdentityUpdatesFundingRequest, inputs: IdentityUpdateSigningInput[], allowUnverifiedPrevouts: false, lockContext?: IdentityLockContext): IdentityUpdatesFundingApproval;
+export {};

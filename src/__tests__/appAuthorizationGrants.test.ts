@@ -20,7 +20,7 @@ import {
   verifyAppAuthorizationStorageState,
   verifyDelegatedAppAuthorization,
 } from "../authorization/grants";
-import { AuthorizationIdentityRevision } from "../authorization/authority";
+import { IdentityRevision } from "../identity/identityAuthority";
 
 const address = (value: number) => toBase58Check(Buffer.alloc(20, value), I_ADDR_VERSION);
 const USER = { identityID: address(1), systemID: address(2) };
@@ -339,7 +339,7 @@ describe("independent delegated grant checks", () => {
 describe("current public storage policy", () => {
   function storageFixture() {
     const f = fixture(true);
-    const current: AuthorizationIdentityRevision = {
+    const current: IdentityRevision = {
       systemID: DELEGATE.systemID,
       status: "active",
       blockheight: 12,
@@ -362,7 +362,7 @@ describe("current public storage policy", () => {
         revocationauthority: f.binding.data.revocationID,
         recoveryauthority: f.binding.data.recoveryID,
       },
-    } as AuthorizationIdentityRevision;
+    } as IdentityRevision;
 
     return { ...f, current, verify: () => verifyAppAuthorizationStorageState(f.binding, [f.key], current) };
   }

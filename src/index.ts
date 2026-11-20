@@ -6,6 +6,9 @@ export type {
   AddressUtxos,
   CurrencyTransferOutput,
   IdentityUpdateCurrencyTransferOptions,
+  IdentityUpdateBatchEntry,
+  IdentityUpdatesTransactionOptions,
+  IdentityUpdatesTransactionResult,
   IdentityUpdateTransactionResult
 } from "./VerusIdInterface";
 export type { VerifyDelegatedGenericRequestOptions } from "./VerusIdInterface";
@@ -73,7 +76,7 @@ export {
 }
 
 export { verifyIdentityUpdateFunding } from "./identity/updateFundingVerification";
-export type { IdentityUpdateFundingApproval, IdentityUpdateSigningInput } from "./identity/updateFundingVerification";
+export type { AnyIdentityUpdateFundingApproval, IdentityUpdateFundingApproval, IdentityUpdatesFundingApproval, IdentityUpdateOutpoint, IdentityUpdateSigningInput } from "./identity/updateFundingVerification";
 export { verifyIdentityUpdateData } from "./identity/updateDataVerification";
 export type { IdentityUpdateDataDecryptor, IdentityUpdateDataDecryptionContext } from "./identity/updateDataVerification";
 export type { LocalIdentityUploadCrypto } from "./identity/localUpdateData";

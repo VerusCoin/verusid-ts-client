@@ -1,6 +1,6 @@
 import BN from "bn.js";
 import { GenericEnvelope } from "verus-typescript-primitives/dist/vdxf/classes/envelope/GenericEnvelope";
-import { AppAuthorizationOffer, AppAuthorizationOfferRole, AppAuthorizationRequestDetails, AppAuthorizationResponseDetails, AppAuthorizationResponseDetailsInterface, AuthenticationRequestDetails, AuthenticationRequestDetailsInterface, CompactIAddressObject, GenericRequest, GenericRequestInterface, GenericResponse, SpendableKeyDetails } from "verus-typescript-primitives";
+import { AppEncryptionRequestDetails, DataResponseOrdinalVDXFObject, AppAuthorizationOffer, AppAuthorizationOfferRole, AppAuthorizationRequestDetails, AppAuthorizationResponseDetails, AppAuthorizationResponseDetailsInterface, AuthenticationRequestDetails, AuthenticationRequestDetailsInterface, CompactIAddressObject, GenericRequest, GenericRequestInterface, GenericResponse, SpendableKeyDetails } from "verus-typescript-primitives";
 import { AuthenticationRecipient } from "../requests/validation";
 import type { AppAuthorizationIdentity } from "verus-typescript-primitives";
 export declare const APP_AUTHORIZATION_SALT_BYTES = 32;
@@ -26,6 +26,11 @@ export interface CreateAppAuthorizationRequestParams extends Pick<GenericRequest
         role: AppAuthorizationOfferRole;
         identity: string | CompactIAddressObject;
     }>;
+    /**
+     * Optional settings for the required app-encryption detail. Omission selects
+     * the ordinary app-scoped viewing channel and binds it to this request.
+     */
+    appEncryption?: AppEncryptionRequestDetails;
     requiresSharedStorage?: boolean;
     isTestnet?: boolean;
 }
@@ -33,6 +38,11 @@ export type AppAuthorizationResponseUser = AuthenticationRecipient;
 export interface CreateAppAuthorizationResponseParams extends Omit<AppAuthorizationResponseDetailsInterface, "version" | "flags" | "requestSigningSystemID" | "delegateID" | "grantID"> {
     user: AppAuthorizationResponseUser;
     createdAt?: BN;
+    /**
+     * Encrypted channel bytes, correlated to the bundled app-encryption request.
+     * Required for success and forbidden for every other outcome.
+     */
+    appEncryptionResponse?: DataResponseOrdinalVDXFObject;
 }
 /** Normalize only the address representation; role validation and deduplication belong to the codec. */
 export declare function normalizeAppAuthorizationOffers(offers: CreateAppAuthorizationRequestParams["offeredIdentities"]): AppAuthorizationOffer[] | undefined;
@@ -44,6 +54,7 @@ export declare function validateAppAuthorizationEnvelope(envelope: GenericEnvelo
 export declare function validateAppAuthorizationRequest(request: GenericRequest, options?: AppAuthorizationRequestOptions): {
     authentication: AuthenticationRequestDetails;
     authorization: AppAuthorizationRequestDetails;
+    appEncryption: AppEncryptionRequestDetails;
 };
 /** Construct a signing template; use the existing signGenericRequest method to sign it. */
 export declare function createAppAuthorizationRequest(params: CreateAppAuthorizationRequestParams): GenericRequest;
@@ -58,5 +69,8 @@ export declare function getAppAuthorizationOperationID(request: GenericRequest):
  * envelope signature separately. An acknowledgment never authorizes later work.
  */
 export declare function validateAppAuthorizationResponse(response: GenericResponse, request: GenericRequest, user: AppAuthorizationResponseUser, maxResponseBytes?: number): AppAuthorizationResponseDetails;
-/** Build a response only after the wallet has resolved the final outcome and selected U. */
+/**
+ * Build a signing template for the resolved outcome and selected user.
+ * Success requires caller-supplied encrypted channel data from the requested derivation.
+ */
 export declare function createAppAuthorizationResponse(request: GenericRequest, params: CreateAppAuthorizationResponseParams): GenericResponse;

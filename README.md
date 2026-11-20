@@ -321,8 +321,8 @@ Validation that is independent of app authorization is exported separately:
 
 The content loader returns raw CMM values; the calling feature applies credential
 or profile policy. Likewise, signature recovery supplies evidence, and the caller
-enforces its authority thresholds. Existing authorization-prefixed exports remain
-available as compatibility aliases or thin policy wrappers.
+enforces its authority thresholds. Authorization uses these same general-purpose
+helpers directly.
 
 Shared time units live in `src/constants/time.ts`; the BN form of JavaScript's
 safe-integer limit lives in `src/constants/numbers.ts`. Feature-specific deadlines
@@ -330,9 +330,9 @@ and protocol limits stay with the policies that define them.
 
 ### Persistent app-instance authorization
 
-The client supports the v1 authorization codecs from the pinned primitives
-`app-authorization-request` branch. `createAppAuthorizationRequest` prepares the
-existing `GenericRequest` envelope; use the existing signer to sign it:
+App-instance authorization is one combined handshake. The experimental request
+has one format, version 1; other versions and obsolete detail shapes reject. `createAppAuthorizationRequest`
+prepares the existing `GenericRequest` envelope; use the existing signer to sign it:
 
 ```typescript
 import BN from 'bn.js';
@@ -345,6 +345,7 @@ const request = createAppAuthorizationRequest({
   expiryTime: new BN(expiryUnixSeconds),
   offeredIdentities: approvedOffers, // { role, identity: canonicalIAddress }[]
   requiresSharedStorage: true,
+  encryptResponseToAddress: appResponseRecipient, // SaplingPaymentAddress
 });
 await delegateClient.signGenericRequest(request, delegateWif);
 ```
@@ -353,7 +354,13 @@ The helper generates a cryptographically random 32-byte salt. Requests containin
 `gift` default to a signed 24-hour expiry; an explicit expiry overrides that
 default. Requests without gifts require an explicit expiry. Offers do not imply
 storage assignments or required counts. The signed details are exactly
-authentication followed by authorization, with the gift nested inside the latter.
+authentication, authorization, then app encryption, with the gift nested inside
+authorization. The factory supplies the standard app-scoped viewing channel when
+`appEncryption` is omitted: derivation index zero and no spending key request.
+Explicit channel settings must use the same request ID and encrypted response
+recipient. A response recipient is mandatory; it may be supplied on the envelope
+or inferred from explicit `appEncryption` details. All user and storage identities
+resolve on the request-signing system.
 
 `validateAppAuthorizationRequest(request, { maxRequestBytes, maxGiftBytes })`
 performs structural admission and current expiry checks. Enforce transport byte
@@ -442,18 +449,26 @@ effects, reconcile retries using the original transactions, and retain the exact
 prepared response for delivery retries. This helper does not store consumed IDs;
 a wallet-local replay store does not guarantee exactly-once execution across devices.
 
-Once the grant and required setup are confirmed, prepare a completion with
-`createAppAuthorizationResponse(request, { user, outcome, storageBindings })`,
-encrypt its details first if requested, then sign it using
-`userClient.signGenericResponse`. The installed app verifies
-it with `userClient.verifyAppAuthorizationResponse(response, retainedRequest, user)`
-on U's signing system. U can be a newly acquired gifted identity, or an existing
-identity on another system, subject to the signed recipient constraints. Final
+Combine the reviewed identity handoff, storage-key edits, and grant credentials
+in one identity-update transaction. `createUpdateIdentitiesTransaction` accepts
+one or more existing identities and retains one verified funding approval.
+For a native gift sweep, `useAllFundingInputs: true` spends every verified ordinary
+native input and returns change to the wallet. The optional `nativeFee` is an exact
+atomic amount. When omitted, the SDK deliberately selects its size-aware default
+allowance as the fee; this is local policy, not an RPC quote. `maxFee` only caps
+the selected fee. Show the exact returned fee before signing.
+
+After confirmation, prepare success with
+`createAppAuthorizationResponse(request, { user, outcome, storageBindings, appEncryptionResponse })`.
+The correlated `appEncryptionResponse` must contain encrypted channel data;
+non-success outcomes cannot include it. Encrypt the whole response to the signed
+recipient, then sign it using `userClient.signGenericResponse`. U must be on the
+request-signing system and satisfy the signed recipient constraints. Final
 correlation remains valid after expiry for a previously admitted/submitted job;
 the wallet must establish that timely submission and confirmation itself. The
 acknowledgment is not a credential for subsequent requests.
 
-For an encrypted completion, supply the optional fifth argument:
+Completion verification requires the fifth argument to decrypt the signed encrypted response:
 
 ```ts
 const valid = await userClient.verifyAppAuthorizationResponse(

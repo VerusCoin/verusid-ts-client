@@ -8,13 +8,13 @@ import {
   VerifiableSignatureData,
 } from "verus-typescript-primitives";
 import {
-  AuthorizationIdentityRevision,
-  AuthorizationIdentitySource,
-  inspectAuthorizationSigners,
-  loadAuthorizationIdentity,
-  loadOriginalAuthorizationIdentity,
-  normalizeAuthorizationKeyID,
-} from "../authorization/authority";
+  IdentityRevision,
+  IdentitySource,
+  loadIdentityRevision,
+  loadIdentityRevisionAtOutpoint,
+  normalizeIdentityKeyID,
+} from "../identity/identityAuthority";
+import { inspectAuthorizationSigners } from "../authorization/authority";
 
 const SYSTEM = new IdentityID(Buffer.alloc(20, 1)).toAddress()!;
 const DELEGATE = new IdentityID(Buffer.alloc(20, 2)).toAddress()!;
@@ -31,7 +31,7 @@ const keys = [1, 2, 3, 4, 5, 6].map((seed) =>
 function revision(
   indices = [0, 1, 2, 3, 4],
   threshold = 1
-): AuthorizationIdentityRevision {
+): IdentityRevision {
   return {
     systemID: SYSTEM,
     identity: {
@@ -99,7 +99,7 @@ function source(identity = revision(), history: any[] = []) {
     request: jest.fn().mockResolvedValue({ result: { history }, error: null }),
   };
 
-  return { rpc, systemID: SYSTEM } as unknown as AuthorizationIdentitySource & {
+  return { rpc, systemID: SYSTEM } as unknown as IdentitySource & {
     rpc: typeof rpc;
   };
 }
@@ -120,7 +120,7 @@ describe("authorization signer policy", () => {
       expect(evidence.valid).toBe(true);
       expect(evidence.signedHeight).toBe(SIGNED_HEIGHT);
       expect(evidence.signedKeyIDs).toEqual([
-        normalizeAuthorizationKeyID(keys[signer].getAddress()),
+        normalizeIdentityKeyID(keys[signer].getAddress()),
       ]);
     }
   );
@@ -289,7 +289,7 @@ describe("authorization signer policy", () => {
 
     expect(evidence.valid).toBe(true);
     expect(evidence.signedKeyIDs).toEqual([
-      normalizeAuthorizationKeyID(uncompressed.getAddress()),
+      normalizeIdentityKeyID(uncompressed.getAddress()),
     ]);
     expect(evidence.eligibleKeyIDs).toEqual(evidence.signedKeyIDs);
 
@@ -329,8 +329,8 @@ describe("authorization signer policy", () => {
     );
 
     expect(evidence.signedKeyIDs).toEqual([
-      normalizeAuthorizationKeyID(keys[0].getAddress()),
-      normalizeAuthorizationKeyID(uncompressed.getAddress()),
+      normalizeIdentityKeyID(keys[0].getAddress()),
+      normalizeIdentityKeyID(uncompressed.getAddress()),
     ]);
     expect(evidence.eligibleKeyIDs).toHaveLength(2);
     expect(evidence.requiredSignatures).toBe(2);
@@ -485,8 +485,8 @@ describe("authorization identity revision lookup", () => {
     const identity = revision();
     identity.identity.systemid = OTHER_SYSTEM;
     const context = source(identity);
-    const first = await loadAuthorizationIdentity(context, binding);
-    await loadAuthorizationIdentity(context, binding);
+    const first = await loadIdentityRevision(context, binding);
+    await loadIdentityRevision(context, binding);
 
     expect(first.systemID).toBe(SYSTEM);
     expect(first.identity.systemid).toBe(OTHER_SYSTEM);
@@ -495,7 +495,7 @@ describe("authorization identity revision lookup", () => {
 
   test("matches the exact outpoint returned at the recorded lookup height", async () => {
     const context = source();
-    const loaded = await loadOriginalAuthorizationIdentity(context, binding, {
+    const loaded = await loadIdentityRevisionAtOutpoint(context, binding, {
       lookupHeight: ORIGINAL_HEIGHT,
       txid: ORIGINAL_TXID.toUpperCase(),
       vout: 1,
@@ -518,7 +518,7 @@ describe("authorization identity revision lookup", () => {
         output: { txid: ORIGINAL_TXID, voutnum: 1 },
       },
     ]);
-    const loaded = await loadOriginalAuthorizationIdentity(context, binding, {
+    const loaded = await loadIdentityRevisionAtOutpoint(context, binding, {
       lookupHeight: ORIGINAL_HEIGHT,
       txid: ORIGINAL_TXID,
       vout: 1,
@@ -556,7 +556,7 @@ describe("authorization identity revision lookup", () => {
     async (...entries) => {
       const context = source({ ...revision(), txid: CURRENT_TXID }, entries);
       await expect(
-        loadOriginalAuthorizationIdentity(context, binding, {
+        loadIdentityRevisionAtOutpoint(context, binding, {
           lookupHeight: ORIGINAL_HEIGHT,
           txid: ORIGINAL_TXID,
           vout: 1,
@@ -577,7 +577,7 @@ describe("authorization identity revision lookup", () => {
     ]);
 
     await expect(
-      loadOriginalAuthorizationIdentity(context, binding, {
+      loadIdentityRevisionAtOutpoint(context, binding, {
         lookupHeight: ORIGINAL_HEIGHT,
         txid: ORIGINAL_TXID,
         vout: 1,
@@ -588,7 +588,7 @@ describe("authorization identity revision lookup", () => {
   test("rejects mismatched source systems before issuing RPC calls", async () => {
     const context = source();
     context.systemID = OTHER_SYSTEM;
-    await expect(loadAuthorizationIdentity(context, binding)).rejects.toThrow(
+    await expect(loadIdentityRevision(context, binding)).rejects.toThrow(
       /different system/
     );
     expect(context.rpc.getIdentity).not.toHaveBeenCalled();
@@ -598,13 +598,13 @@ describe("authorization identity revision lookup", () => {
     const identity = revision();
     identity.identity.identityaddress = OTHER_SYSTEM;
     await expect(
-      loadAuthorizationIdentity(source(identity), binding)
+      loadIdentityRevision(source(identity), binding)
     ).rejects.toThrow(/identity/);
     await expect(
-      loadAuthorizationIdentity(source({ ...revision(), vout: -1 }), binding)
+      loadIdentityRevision(source({ ...revision(), vout: -1 }), binding)
     ).rejects.toThrow(/uint32/);
     await expect(
-      loadAuthorizationIdentity(source({ ...revision(), txid: "123" }), binding)
+      loadIdentityRevision(source({ ...revision(), txid: "123" }), binding)
     ).rejects.toThrow(/hex/);
   });
 
@@ -615,7 +615,7 @@ describe("authorization identity revision lookup", () => {
       error: { message: "History unavailable" },
     });
     await expect(
-      loadOriginalAuthorizationIdentity(context, binding, {
+      loadIdentityRevisionAtOutpoint(context, binding, {
         lookupHeight: ORIGINAL_HEIGHT,
         txid: ORIGINAL_TXID,
         vout: 1,
