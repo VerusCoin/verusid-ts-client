@@ -108,6 +108,7 @@ import {
 } from "./identity/registrationSigning";
 import { verifyIdentityRegistrationFunding } from "./identity/registrationFundingVerification";
 import { RegistrationError } from "./identity/registrationPolicy";
+import { paymentOutput } from "./identity/registrationTransaction";
 import { IdentityLockContext } from "./identity/identityLocks";
 import { AnyIdentityUpdateFundingApproval, IdentityUpdateFundingApproval, IdentityUpdatesFundingApproval, createIdentityUpdateFundingApproval, defaultIdentityUpdateFeeCap, identityUpdateFeeCap, verifyIdentityUpdateFunding, verifyIdentityDefinitionOutput } from "./identity/updateFundingVerification";
 import { amount as fundingAmount, nativeAmount, transaction as fundingTransaction, validAddress } from "./identity/fundingPrimitives";
@@ -239,7 +240,10 @@ export type IdentityUpdatesTransactionOptions = Pick<
   | "isTestnet"
 > & {
   currencyTransferOutputs?: CurrencyTransferOutput[];
-  /** Spend every provided ordinary native input, returning the remainder as change. */
+  /**
+   * Spend every ordinary native input, paying native transfers and returning
+   * the remainder as change.
+   */
   useAllFundingInputs?: boolean;
   /**
    * Exact atomic fee for local all-input funding. If omitted, the existing
@@ -2399,13 +2403,9 @@ class VerusIdInterface {
     if (options.nativeFee !== undefined && !options.useAllFundingInputs) {
       throw new Error("An exact native fee requires local all-input funding.");
     }
-    if (
-      options.useAllFundingInputs &&
-      (options.fundRawTransactionResult != null ||
-        options.currencyTransferOutputs?.length)
-    ) {
+    if (options.useAllFundingInputs && options.fundRawTransactionResult != null) {
       throw new Error(
-        "Local all-input funding supports identity updates and native change only."
+        "Local all-input funding cannot use an external funding result."
       );
     }
     for (const update of updates) {
@@ -2481,6 +2481,21 @@ class VerusIdInterface {
       );
     }
     const transfers = options.currencyTransferOutputs ?? [];
+    if (options.useAllFundingInputs) {
+      for (const output of transfers) {
+        const values = VerusIdInterface.getCurrencyValueMap(output);
+        if (
+          VerusIdInterface.isReserveTransferOutput(output) ||
+          values.size !== 1 ||
+          !values.has(chainId) ||
+          !(output.address?.type.eq(DEST_PKH) || output.address?.type.eq(DEST_ID))
+        ) {
+          throw new Error(
+            "Local all-input funding supports ordinary native transfers only."
+          );
+        }
+      }
+    }
     if (transfers.length) {
       unfundedTxHex = VerusIdInterface.combineUnfundedTransactions(
         unfundedTxHex,
@@ -2559,13 +2574,30 @@ class VerusIdInterface {
           "Locally selected native fee exceeds the approved cap."
         );
       }
-      const change = total.minus(selectedFee);
+      // Planned identity outputs carry no balance. Native payments, including
+      // an owner's future fee reserve, are paid before sweeping the remainder.
+      const payments = local.outs.reduce(
+        (sum: BigNumber, output: { value: number }) =>
+          sum.plus(nativeAmount(output.value)),
+        new BigNumber(0)
+      );
+      const change = total.minus(payments).minus(selectedFee);
       if (change.isNegative())
-        throw new Error("Insufficient native balance for the selected fee.");
+        throw new Error(
+          "Insufficient native balance for payments and the selected fee."
+        );
       if (change.gt(0)) {
+        // Reuse the canonical payment builder so change can belong to an
+        // identity as well as a transparent key, without changing its policy.
+        const output = paymentOutput(
+          changeAddress,
+          { [chainId]: change.toFixed(0) },
+          chainId,
+          "change"
+        );
         local.outs.push({
-          value: nativeAmount(change.toNumber()).toNumber(),
-          script: address.toOutputScript(changeAddress, networks.verus),
+          value: nativeAmount(Number(output.value)).toNumber(),
+          script: Buffer.from(output.scriptHex, "hex"),
         });
       }
       fundedTxHex = local.toHex();

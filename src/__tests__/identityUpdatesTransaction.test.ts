@@ -5,13 +5,16 @@ import {
   Transaction,
   networks,
   script,
+  smarttxs,
   SmartTransactionSignatures,
 } from "@bitgo/utxo-lib";
 import {
   ContentMultiMap,
   DataDescriptor,
   DataDescriptorKey,
+  DEST_ID,
   DEST_PKH,
+  FLAG_DEST_AUX,
   Identity,
   IdentityScript,
   IdentityUpdateRequestDetails,
@@ -22,6 +25,7 @@ import {
   nameAndParentAddrToIAddr,
 } from "verus-typescript-primitives";
 import VerusIdInterface, {
+  CurrencyTransferOutput,
   IdentityUpdatesTransactionOptions,
 } from "../VerusIdInterface";
 import {
@@ -42,9 +46,9 @@ const delegate = ECPair.fromPrivateKeyBuffer(
   Buffer.alloc(32, 3),
   networks.verus
 );
-const destination = (address: string) =>
+const destination = (address: string, type = DEST_PKH) =>
   new TransferDestination({
-    type: DEST_PKH,
+    type,
     destinationBytes: fromBase58Check(address).hash,
   });
 const paymentOutputs = (
@@ -203,10 +207,13 @@ function fixture(reserve = false) {
       throw new Error("Unexpected RPC: " + request.method);
     }
   );
-  const build = (options: IdentityUpdatesTransactionOptions = {}) =>
+  const build = (
+    options: IdentityUpdatesTransactionOptions = {},
+    changeAddress = wallet.getAddress()
+  ) =>
     client.createUpdateIdentitiesTransaction(
       updates,
-      wallet.getAddress(),
+      changeAddress,
       utxos,
       {
         chainIAddr: SYSTEM,
@@ -687,7 +694,11 @@ test.each([
   "fee cap",
   "invalid fee",
   "provider result",
-  "transfer",
+  "reserve payment",
+  "mixed payment",
+  "conversion",
+  "flagged destination",
+  "insufficient for payment",
 ])("rejects unsafe local all-input funding: %s", async (kind) => {
   const f = fixture(kind === "reserve");
   const options: IdentityUpdatesTransactionOptions = {
@@ -707,15 +718,139 @@ test.each([
       fee: 0,
       changepos: 0,
     };
-  if (kind === "transfer")
+  if (
+    [
+      "reserve payment",
+      "mixed payment",
+      "conversion",
+      "flagged destination",
+      "insufficient for payment",
+    ].includes(kind)
+  ) {
+    const transfer: CurrencyTransferOutput = {
+      currencies: { [SYSTEM]: "1" },
+      address: destination(wallet.getAddress()),
+    };
+    if (kind === "reserve payment") transfer.currencies = { [TOKEN]: "1" };
+    if (kind === "mixed payment") transfer.currencies[TOKEN] = "1";
+    if (kind === "insufficient for payment")
+      transfer.currencies[SYSTEM] = String(BALANCE);
+    if (kind === "flagged destination")
+      transfer.address = destination(
+        wallet.getAddress(),
+        DEST_PKH.or(FLAG_DEST_AUX)
+      );
     options.currencyTransferOutputs = [
       {
-        currencies: { [SYSTEM]: "1" },
-        address: destination(wallet.getAddress()),
+        ...transfer,
+        ...(kind === "conversion" ? { convertto: TOKEN } : {}),
       },
     ];
+  }
   await expect(f.build(options)).rejects.toThrow();
   expect(f.calls).not.toContain("fundrawtransaction");
+});
+
+test.each([DEST_PKH, DEST_ID])(
+  "pays the owner's reserve and sweeps remaining gift funds to storage (destination type %s)",
+  async (type) => {
+    const f = fixture();
+    const ownerReserve = 500000;
+    const ownerAddress = type.eq(DEST_ID) ? f.userID : wallet.getAddress();
+    const built = await f.build(
+      {
+        useAllFundingInputs: true,
+        currencyTransferOutputs: [
+          {
+            currencies: { [SYSTEM]: String(ownerReserve) },
+            address: destination(ownerAddress, type),
+          },
+        ],
+      },
+      f.storageID
+    );
+    const tx = Transaction.fromHex(built.hex, networks.verus);
+    const reserve = smarttxs.unpackOutput(tx.outs[2], SYSTEM);
+    const change = smarttxs.unpackOutput(tx.outs[3], SYSTEM);
+
+    expect(f.calls).toEqual(["getrawtransaction"]);
+    expect(tx.ins).toHaveLength(3);
+    expect(tx.outs).toHaveLength(4);
+    expect(reserve.destinations).toEqual([ownerAddress]);
+    expect(tx.outs[2].value).toBe(ownerReserve);
+    expect(change.destinations).toEqual([f.storageID]);
+    expect(tx.outs[3].value).toBe(BALANCE - ownerReserve - FEE);
+    expect(built.fundingApproval.changeAddress).toBe(f.storageID);
+    expect(built.fundingApproval.nativeFee).toBe(String(FEE));
+    expect(built.deltas.get(SYSTEM)!.toFixed(0)).toBe(
+      String(-ownerReserve - FEE)
+    );
+
+    const signed = f.client.signUpdateIdentityTransaction(
+      built.hex,
+      built.utxos,
+      built.utxos.map(() => [donor.toWIF()]),
+      built.fundingApproval,
+      lockContext
+    );
+    expect(
+      verifyIdentityUpdateFunding(
+        built.fundingApproval,
+        signed,
+        built.utxos,
+        lockContext
+      )
+    ).toBe(true);
+
+    // Neither the explicit owner payment nor the storage remainder can be
+    // redirected or resized after the wallet has retained the funding approval.
+    for (const index of [2, 3]) {
+      for (const tampering of ["recipient", "amount"]) {
+        const changed = Transaction.fromHex(built.hex, networks.verus);
+        if (tampering === "recipient")
+          changed.outs[index].script = paymentOutputs(
+            { [SYSTEM]: String(changed.outs[index].value) },
+            delegate.getAddress()
+          )[0].script;
+        else changed.outs[index].value--;
+        expect(() =>
+          verifyIdentityUpdateFunding(
+            built.fundingApproval,
+            changed.toHex(),
+            built.utxos,
+            lockContext
+          )
+        ).toThrow();
+      }
+    }
+  }
+);
+
+test("omits change when native payments and the selected fee spend every gift input", async () => {
+  const f = fixture();
+  const built = await f.build(
+    {
+      useAllFundingInputs: true,
+      currencyTransferOutputs: [
+        {
+          currencies: { [SYSTEM]: String(BALANCE - FEE) },
+          address: destination(f.userID, DEST_ID),
+        },
+      ],
+    },
+    f.storageID
+  );
+  const tx = Transaction.fromHex(built.hex, networks.verus);
+  expect(tx.outs).toHaveLength(3);
+  expect(built.fundingApproval.nativeFee).toBe(String(FEE));
+  expect(
+    verifyIdentityUpdateFunding(
+      built.fundingApproval,
+      built.hex,
+      built.utxos,
+      lockContext
+    )
+  ).toBe(true);
 });
 
 test("rejects local fee options when funding is delegated to a provider", async () => {

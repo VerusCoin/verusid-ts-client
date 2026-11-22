@@ -76,7 +76,10 @@ export type IdentityUpdateBatchEntry = {
 };
 export type IdentityUpdatesTransactionOptions = Pick<IdentityUpdateCurrencyTransferOptions, "chainIAddr" | "maxFee" | "fundRawTransactionResult" | "currentHeight" | "parseVdxfObjects" | "isTestnet"> & {
     currencyTransferOutputs?: CurrencyTransferOutput[];
-    /** Spend every provided ordinary native input, returning the remainder as change. */
+    /**
+     * Spend every ordinary native input, paying native transfers and returning
+     * the remainder as change.
+     */
     useAllFundingInputs?: boolean;
     /**
      * Exact atomic fee for local all-input funding. If omitted, the existing
