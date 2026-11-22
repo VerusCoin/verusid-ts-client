@@ -1,6 +1,6 @@
 import { VerusdRpcInterface } from "verusd-rpc-ts-client";
 import { RpcRequestResult } from "verusd-rpc-ts-client/lib/types/RpcRequest";
-import { ApiRequest, GetBlockRequest, GetCurrencyRequest, GetIdentityRequest, GetInfoRequest, GetRawTransactionRequest, GetTxOutRequest } from "verus-typescript-primitives";
+import { ApiRequest, GetBlockRequest, GetCurrencyRequest, GetIdentityRequest, GetIdentityContentRequest, GetInfoRequest, GetRawTransactionRequest, GetTxOutRequest } from "verus-typescript-primitives";
 /**
  * Optional batch transport supplied by the caller.
  *
@@ -20,6 +20,7 @@ declare const requestTypes: {
     getRawTransaction: typeof GetRawTransactionRequest;
     getTxOut: typeof GetTxOutRequest;
     getIdentity: typeof GetIdentityRequest;
+    getIdentityContent: typeof GetIdentityContentRequest;
 };
 type ReadMethod = keyof typeof requestTypes;
 /** RPC method and arguments, using the same types as its single-request API. */

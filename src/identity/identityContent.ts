@@ -14,6 +14,7 @@ import {
   validateIdentityRevision,
 } from "./identityAuthority";
 import { validAddress } from "./fundingPrimitives";
+import { deferAuthorizationContentCheck } from "../authorization/readScope";
 
 const CONFIRMED_BLOCK_VERBOSITY = 1;
 const FIRST_CONTENT_HEIGHT = 0;
@@ -67,8 +68,8 @@ export interface IdentityContentSnapshot {
 
 /**
  * Load complete removal-aware content for a key at a confirmed chain revision.
- * Recheck the active block and identity outpoint before returning the snapshot.
- * Values are not decoded and results are not cached; consumers apply their own
+ * Recheck the active block and identity outpoint before returning the snapshot,
+ * or join an authorization scope's mandatory final check. Consumers apply their
  * credential/profile policy to the raw CMM after this provenance check.
  */
 export async function loadCurrentIdentityContent(
@@ -170,6 +171,12 @@ export async function loadCurrentIdentityContent(
       Object.getPrototypeOf(effectiveCmm) !== null)
   ) {
     throw new Error("Expected a raw effective identity CMM object.");
+  }
+
+  // The scope has already retained the info/block reads above. Register this
+  // revision so one final batch proves it and every other authorization read.
+  if (deferAuthorizationContentCheck(rpc, expected.identityID, revision)) {
+    return { revision, readHeight, blockHash };
   }
 
   const [currentBlockHash, current] = await Promise.all([

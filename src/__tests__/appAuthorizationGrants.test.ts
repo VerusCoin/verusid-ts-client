@@ -139,7 +139,7 @@ describe("independent delegated grant checks", () => {
     expect(f.options.verifyUserControl).toHaveBeenCalledWith(USER);
     expect(f.options.verifyAuthority).toHaveBeenCalledTimes(1);
     expect(f.options.verifyStorageControl).not.toHaveBeenCalled();
-    expect(f.options.verifyDelegatorProfile).toHaveBeenCalledTimes(2);
+    expect(f.options.verifyDelegatorProfile).toHaveBeenCalledTimes(1);
     expect(f.options.verifyDelegatorProfile).toHaveBeenCalledWith({
       identityID: APP_ID, systemID: DELEGATE.systemID,
     });
@@ -154,24 +154,26 @@ describe("independent delegated grant checks", () => {
     expect(f.options.verifyAuthority).not.toHaveBeenCalled();
   });
 
-  test("surfaces unsupported profile presence before private control or authority checks", async () => {
+  test("surfaces unsupported profile presence at the final authorization check", async () => {
     const f = fixture();
     f.options.verifyDelegatorProfile = async () => { throw new UnsupportedDelegatorProfileError(); };
 
     await expect(verifyDelegatedAppAuthorization(f.options)).rejects.toMatchObject({
       code: "UNSUPPORTED_DELEGATOR_PROFILE",
     });
-    expect(f.options.verifyUserControl).not.toHaveBeenCalled();
-    expect(f.options.verifyAuthority).not.toHaveBeenCalled();
+    expect(f.options.verifyUserControl).toHaveBeenCalledTimes(1);
+    expect(f.options.verifyAuthority).toHaveBeenCalledTimes(1);
     expect(f.options.verifyStorageControl).not.toHaveBeenCalled();
   });
 
   test("does not swallow a profile added while checking a candidate grant", async () => {
     const f = fixture();
     f.options.records.push(...fixture(false, "cd".repeat(32)).records);
-    f.options.verifyDelegatorProfile = jest.fn()
-      .mockResolvedValueOnce(undefined)
-      .mockRejectedValue(new UnsupportedDelegatorProfileError());
+    let profileAdded = false;
+    f.options.verifyAuthority = jest.fn(async () => { profileAdded = true; return true; });
+    f.options.verifyDelegatorProfile = jest.fn(async () => {
+      if (profileAdded) throw new UnsupportedDelegatorProfileError();
+    });
 
     await expect(verifyDelegatedAppAuthorization(f.options)).rejects.toBeInstanceOf(UnsupportedDelegatorProfileError);
     expect(f.options.verifyAuthority).toHaveBeenCalledTimes(1);
@@ -182,15 +184,14 @@ describe("independent delegated grant checks", () => {
     f.options.verifyDelegatorProfile = async () => { throw new Error("RPC unavailable"); };
 
     expect(await verifyDelegatedAppAuthorization(f.options)).toBeUndefined();
-    expect(f.options.verifyUserControl).not.toHaveBeenCalled();
-    expect(f.options.verifyAuthority).not.toHaveBeenCalled();
+    expect(f.options.verifyUserControl).toHaveBeenCalledTimes(1);
+    expect(f.options.verifyAuthority).toHaveBeenCalledTimes(1);
   });
 
   test("a failed final profile read rejects all grants for the same app", async () => {
     const f = fixture();
     f.options.records.push(...fixture(false, "cd".repeat(32)).records);
     f.options.verifyDelegatorProfile = jest.fn()
-      .mockResolvedValueOnce(undefined)
       .mockRejectedValueOnce(new Error("RPC unavailable"))
       .mockResolvedValue(undefined);
 

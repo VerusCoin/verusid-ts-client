@@ -226,9 +226,8 @@ export async function verifyDelegatedAppAuthorization(
       return undefined;
     }
 
-    // Existing approvals cannot bypass a profile introduced after they were
-    // written. This policy is scoped to A on D's signing system, never U's.
-    await verifyDelegatorProfile({ identityID: appID, systemID: delegate.systemID });
+    // Profile policy is checked once at the final boundary below, after wallet
+    // callbacks. An earlier complete content read would immediately be repeated.
     if (await verifyUserControl(snapshotRequestValue(user)) !== true) return undefined;
 
     // Never let a management record from another U or system complete a grant.

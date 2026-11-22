@@ -118,6 +118,7 @@ import { applyLocalIdentityUpdate, LocalIdentityUpdateResult, validateSupportedI
 import { validateFullIdentityUpdate } from "./identity/fullIdentityUpdateValidation";
 import { MAX_IDENTITY_UPDATE_EXPIRY_DELTA, MIN_IDENTITY_UPDATE_COUNT, MIN_IDENTITY_UPDATE_EXPIRY_DELTA, validateIdentityUpdateTransactionSize } from "./identity/updateLimits";
 import { snapshotRequestValue } from "./utils/requestSnapshot";
+import { createAuthorizationReadScope } from "./authorization/readScope";
 import {
   dropEmptyIdentityContent,
   validateIdentityDefinition,
@@ -3023,7 +3024,8 @@ class VerusIdInterface {
   private async verifySignatureCreationTime(
     createdAt: number | BN | undefined,
     signedHeight: number,
-    sigBlockTime?: number
+    sigBlockTime?: number,
+    rpc = this.interface
   ): Promise<boolean> {
     const timestamp = new BigNumber(createdAt?.toString() ?? NaN);
 
@@ -3032,7 +3034,7 @@ class VerusIdInterface {
     let blocktime = sigBlockTime;
 
     if (blocktime == null) {
-      const response = await this.interface.getBlock(signedHeight.toString());
+      const response = await rpc.getBlock(signedHeight.toString());
       if (response.error) throw new Error(response.error.message);
 
       blocktime = (response.result as BlockInfo).time;
@@ -3046,12 +3048,13 @@ class VerusIdInterface {
   private async loadAuthorizationSignatureContext(
     envelope: GenericEnvelope,
     sigBlockTime?: number,
-    allowEncryptedDetails = false
+    allowEncryptedDetails = false,
+    rpc = this.interface
   ) {
     validateAppAuthorizationEnvelope(envelope, true, allowEncryptedDetails);
 
     const metadata = envelope.signature!;
-    const source = { rpc: this.interface, systemID: await this.getChainId() };
+    const source = { rpc, systemID: await this.getChainId() };
     const delegate: AppAuthorizationIdentity = {
       identityID: metadata.identityID.toIAddress(),
       systemID: metadata.systemID.toIAddress(),
@@ -3064,12 +3067,13 @@ class VerusIdInterface {
       metadata.signatureAsVch.toString("base64"),
       delegate.systemID
     );
-    const [signedIdentity, currentIdentity] = await Promise.all([
+    const [signedIdentity, currentIdentity, validTime] = await Promise.all([
       loadIdentityRevision(source, delegate, signature.height),
       loadIdentityRevision(source, delegate),
+      this.verifySignatureCreationTime(envelope.createdAt, signature.height, sigBlockTime, rpc),
     ]);
 
-    if (!await this.verifySignatureCreationTime(envelope.createdAt, signature.height, sigBlockTime) ||
+    if (!validTime ||
         !inspectAuthorizationSigners(envelope, signedIdentity, currentIdentity).valid) {
       return undefined;
     }
@@ -3174,9 +3178,11 @@ class VerusIdInterface {
       const request = snapshotRequestValue(envelope);
       const rpc = this.interface;
       const configuredChain = rpc.chain;
+      const reads = createAuthorizationReadScope(rpc);
+      const ownsReads = reads.rpc !== rpc;
 
       try {
-        const context = await this.loadAuthorizationSignatureContext(request, sigBlockTime);
+        const context = await this.loadAuthorizationSignatureContext(request, sigBlockTime, false, reads.rpc);
 
         if (!context || (chainIAddr != null && chainIAddr !== context.delegate.systemID)) return false;
 
@@ -3187,12 +3193,17 @@ class VerusIdInterface {
           identityID: request.appOrDelegatorID!.toIAddress(),
         });
         validateAppAuthorizationRequest(request);
+        if (!envelope.toBuffer().equals(request.toBuffer())) return false;
+        if (ownsReads) await reads.assertCurrent();
+        validateAppAuthorizationRequest(request);
 
         return this.interface === rpc && rpc.chain === configuredChain &&
           envelope.toBuffer().equals(request.toBuffer());
       } catch (error) {
         if (error instanceof UnsupportedDelegatorProfileError) throw error;
         return false;
+      } finally {
+        if (ownsReads) reads.close();
       }
     }
 
@@ -3223,6 +3234,8 @@ class VerusIdInterface {
     const retained = snapshotRequestValue(options);
     const rpc = this.interface;
     const configuredChain = rpc.chain;
+    const reads = createAuthorizationReadScope(rpc);
+    const ownsReads = reads.rpc !== rpc;
 
     try {
       if (hasAppAuthorizationRequest(request) || !request.hasAppOrDelegatorID() ||
@@ -3243,7 +3256,7 @@ class VerusIdInterface {
 
       if (!isUnexpired()) return false;
 
-      const context = await this.loadAuthorizationSignatureContext(request, retained.sigBlockTime);
+      const context = await this.loadAuthorizationSignatureContext(request, retained.sigBlockTime, false, reads.rpc);
       if (!context) return false;
 
       const grant = await verifyDelegatedAppAuthorization({
@@ -3271,7 +3284,8 @@ class VerusIdInterface {
         },
       });
 
-      if (grant == null) return false;
+      if (grant == null || !envelope.toBuffer().equals(request.toBuffer())) return false;
+      if (ownsReads) await reads.assertCurrent();
 
       return isUnexpired() && this.interface === rpc &&
         rpc.chain === configuredChain && envelope.toBuffer().equals(request.toBuffer()) &&
@@ -3280,6 +3294,8 @@ class VerusIdInterface {
     } catch (error) {
       if (error instanceof UnsupportedDelegatorProfileError) throw error;
       return false;
+    } finally {
+      if (ownsReads) reads.close();
     }
   }
 

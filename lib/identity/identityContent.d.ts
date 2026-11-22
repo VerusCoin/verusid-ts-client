@@ -12,8 +12,8 @@ export interface IdentityContentSnapshot {
 }
 /**
  * Load complete removal-aware content for a key at a confirmed chain revision.
- * Recheck the active block and identity outpoint before returning the snapshot.
- * Values are not decoded and results are not cached; consumers apply their own
+ * Recheck the active block and identity outpoint before returning the snapshot,
+ * or join an authorization scope's mandatory final check. Consumers apply their
  * credential/profile policy to the raw CMM after this provenance check.
  */
 export declare function loadCurrentIdentityContent(source: IdentityContentSource, binding: IdentityBinding, vdxfKey: string): Promise<IdentityContentSnapshot>;

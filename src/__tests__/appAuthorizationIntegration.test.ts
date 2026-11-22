@@ -200,7 +200,7 @@ describe("authorization admission through VerusIdInterface", () => {
     const f = fixture();
     const envelope = await request(f.client, f.signed);
     expect(await f.client.verifyGenericRequest(envelope)).toBe(true);
-    expect(f.client.interface.getIdentity).toHaveBeenCalledWith(APP, undefined);
+    expect(f.client.interface.getIdentity).toHaveBeenCalledWith(APP);
 
     f.current.identity.primaryaddresses = [NEW_KEY.getAddress()];
     expect(
@@ -336,17 +336,16 @@ describe("delegated handler admission", () => {
       f.signed,
       SIGNED_HEIGHT
     );
-    const verifyFreshness = jest
-      .fn()
-      .mockResolvedValueOnce(true)
-      .mockResolvedValueOnce(false);
+    let controlChecked = false;
+    const verifyFreshness = jest.fn(async () => !controlChecked);
     expect(
       await f.client.verifyDelegatedGenericRequest(envelope, {
         ...approval(f.original),
+        verifyUserControl: async () => { controlChecked = true; return true; },
         verifyFreshness,
       })
     ).toBe(false);
-    expect(verifyFreshness).toHaveBeenCalledTimes(2);
+    expect(verifyFreshness).toHaveBeenCalledTimes(1);
   });
 
   test("rejects a changed selected user even when the earlier user passed control checks", async () => {
@@ -404,7 +403,7 @@ describe("future delegator profile compatibility", () => {
     ).rejects.toBeInstanceOf(UnsupportedDelegatorProfileError);
   });
 
-  test("checks existing grants before wallet control callbacks and permits effective removal", async () => {
+  test("checks existing grants at the final boundary and permits effective removal", async () => {
     const f = fixture();
     const envelope = await request(f.client, f.signed, false);
     const options = approval(f.original);
@@ -415,7 +414,7 @@ describe("future delegator profile compatibility", () => {
     ).rejects.toMatchObject({
       code: "UNSUPPORTED_DELEGATOR_PROFILE",
     });
-    expect(options.verifyUserControl).not.toHaveBeenCalled();
+    expect(options.verifyUserControl).toHaveBeenCalledTimes(1);
     expect(options.verifyStorageControl).not.toHaveBeenCalled();
 
     delete f.effectiveCmm[DELEGATOR_PROFILE_VDXF_KEY.vdxfid];
@@ -444,10 +443,8 @@ describe("future delegator profile compatibility", () => {
     const f = fixture();
     const envelope = await request(f.client, f.signed, false);
     const options = approval(f.original);
-    let freshnessChecks = 0;
     options.verifyFreshness = async () => {
-      if (++freshnessChecks === 2)
-        f.effectiveCmm[DELEGATOR_PROFILE_VDXF_KEY.vdxfid] = [];
+      f.effectiveCmm[DELEGATOR_PROFILE_VDXF_KEY.vdxfid] = [];
       return true;
     };
 
@@ -1049,5 +1046,55 @@ describe("signed completion correlation", () => {
     expect(
       returnedPlaintext!.equals(Buffer.alloc(returnedPlaintext!.length))
     ).toBe(true);
+  });
+});
+
+
+describe("authorization transport budgets", () => {
+  test.each([
+    { bootstrap: true, commands: 12, batches: 5 },
+    { bootstrap: false, commands: 14, batches: 6 },
+  ])("batches admission and downloads each profile once (bootstrap=$bootstrap)", async budget => {
+    const f = fixture();
+    const envelope = await request(f.client, f.signed, budget.bootstrap);
+    const commands: string[] = [];
+    const batches: string[][] = [];
+    (f.client.interface as any).requestMany = async (requests: any[]) => {
+      batches.push(requests.map(request => request.cmd));
+      return Promise.all(requests.map(request => {
+        commands.push(request.cmd);
+        const method = ["getIdentity", "getInfo", "getBlock", "getIdentityContent"].find(
+          name => name.toLowerCase() === request.cmd
+        )!;
+        return (f.client.interface as any)[method](...request.getParams());
+      }));
+    };
+    const valid = budget.bootstrap
+      ? await f.client.verifyGenericRequest(envelope)
+      : await f.client.verifyDelegatedGenericRequest(envelope, approval(f.original));
+    expect(valid).toBe(true);
+    expect(commands).toHaveLength(budget.commands);
+    expect(batches).toHaveLength(budget.batches);
+    expect(commands.filter(method => method === "getidentitycontent")).toHaveLength(1);
+    expect(batches[batches.length - 1]).toContain("getinfo");
+    expect(batches[batches.length - 1]).toContain("getidentity");
+    expect(batches[batches.length - 1]).toContain("getblock");
+  });
+
+  test("bootstrap expiry is checked again after the final network batch", async () => {
+    const f = fixture();
+    const envelope = await request(f.client, f.signed);
+    let contentRead = false;
+    const loadContent = f.client.interface.getIdentityContent;
+    f.client.interface.getIdentityContent = (async (...args: any[]) => {
+      contentRead = true;
+      return (loadContent as any)(...args);
+    }) as any;
+    const getInfo = f.client.interface.getInfo;
+    f.client.interface.getInfo = (async () => {
+      if (contentRead) (Date.now as jest.Mock).mockReturnValue((NOW + 3601) * 1000);
+      return getInfo();
+    }) as any;
+    expect(await f.client.verifyGenericRequest(envelope)).toBe(false);
   });
 });
