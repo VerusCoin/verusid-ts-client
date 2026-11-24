@@ -5,6 +5,7 @@ export type { VerifyDelegatedGenericRequestOptions } from "./VerusIdInterface";
 export * from "./authorization/handshake";
 export * from "./authorization/authority";
 export * from "./authorization/grants";
+export * from "./authorization/identities";
 export * from "./authorization/profile";
 export { UnsupportedDelegatorProfileError } from "verus-typescript-primitives";
 export * from "./requests/validation";

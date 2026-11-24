@@ -44,6 +44,13 @@ function fixture(batch = true) {
       cansignfor: false,
       canspendfor: false,
     },
+    transaction: {
+      txid: "cd".repeat(32),
+      hex: "00",
+      height: READ_HEIGHT,
+      blockhash: BLOCK_HASH,
+      confirmations: 1,
+    },
     history: { identities: [{ txid: "ef".repeat(32), vout: 0 }] },
   };
   const commands: string[] = [];
@@ -62,6 +69,8 @@ function fixture(batch = true) {
         ? state.info
         : command === "getblock"
         ? state.block
+        : command === "getrawtransaction"
+        ? state.transaction
         : command === "getidentityhistory"
         ? state.history
         : command === "getidentitycontent"
@@ -90,6 +99,7 @@ function fixture(batch = true) {
     "getBlock",
     "getIdentity",
     "getIdentityContent",
+    "getRawTransaction",
   ])
     rpc[name] = async () => {
       http++;
@@ -249,4 +259,56 @@ test("a signing-only scope still checks node synchronization before completion",
   await scope.rpc.getIdentity(IDENTITY);
   f.state.info.longestchain++;
   await expect(scope.assertCurrent()).rejects.toThrow(/changed/);
+});
+
+test.each([true, false])(
+  "shares verbose transaction reads and includes one final freshness check (batch=%s)",
+  async (batch) => {
+    const f = fixture(batch);
+    const scope = createAuthorizationReadScope(f.rpc);
+    const txid = f.state.transaction.txid;
+    const [first, second] = await Promise.all([
+      scope.rpc.getRawTransaction(txid, 1),
+      scope.rpc.getRawTransaction(txid, 1),
+    ]);
+    expect(f.count()).toEqual({ rpc: 1, http: 1 });
+    first.result.height = 1;
+    expect(second.result.height).toBe(READ_HEIGHT);
+    f.state.transaction.confirmations++;
+    await scope.assertCurrent();
+    expect(
+      f.commands.filter((command) => command === "getrawtransaction")
+    ).toHaveLength(2);
+    expect(f.count()).toEqual({ rpc: 3, http: batch ? 2 : 3 });
+  }
+);
+
+test.each([
+  { confirmations: 0 },
+  { confirmations: -1 },
+  { height: READ_HEIGHT + 1 },
+  { blockhash: "ff".repeat(32) },
+  { txid: "ff".repeat(32) },
+  { hex: "01" },
+])(
+  "rejects changed verbose transaction evidence on final: %j",
+  async (changed) => {
+    const f = fixture();
+    const scope = createAuthorizationReadScope(f.rpc);
+    await scope.rpc.getRawTransaction(f.state.transaction.txid, 1);
+    Object.assign(f.state.transaction, changed);
+    await expect(scope.assertCurrent()).rejects.toThrow(/changed/);
+  }
+);
+
+test("an already unconfirmed transaction is not retained as accepted authority", async () => {
+  const f = fixture();
+  const scope = createAuthorizationReadScope(f.rpc);
+  f.state.transaction.confirmations = 0;
+  await scope.rpc.getRawTransaction(f.state.transaction.txid, 1);
+  await scope.rpc.getIdentity(IDENTITY);
+  await expect(scope.assertCurrent()).resolves.toBeUndefined();
+  expect(
+    f.commands.filter((command) => command === "getrawtransaction")
+  ).toHaveLength(1);
 });

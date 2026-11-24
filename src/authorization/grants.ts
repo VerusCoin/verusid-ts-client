@@ -2,15 +2,16 @@ import {
   AppAuthorizationIdentity,
   AuthorizationCredential,
   AuthorizationStorageBindingCredential,
-  AuthorizationStorageKeyCredential,
-  AuthorizationStorageRecord,
   Credential,
   I_ADDR_VERSION,
   UnsupportedDelegatorProfileError,
   decodeDestination,
+  normalizeFixedLengthHex,
   verifyAppAuthorizationStorageManifest,
 } from "verus-typescript-primitives";
+import { HASH160_BYTE_LENGTH } from "verus-typescript-primitives/dist/constants/vdxf";
 import { snapshotRequestValue } from "../utils/requestSnapshot";
+import { ResolvedAppAuthorizationIdentities } from "./identities";
 import {
   IdentityRevision,
   validateIdentityRevision,
@@ -18,10 +19,11 @@ import {
 
 export type AppAuthorizationRecord =
   | AuthorizationCredential
-  | AuthorizationStorageRecord;
+  | AuthorizationStorageBindingCredential;
 
 /** Retain the exact encrypted CMM value; reserializing plaintext cannot identify a removal. */
-export interface AppAuthorizationCredentialSource extends AppAuthorizationIdentity {
+export interface AppAuthorizationCredentialSource
+  extends AppAuthorizationIdentity {
   outerKey: string;
   storedValue: Buffer;
 }
@@ -44,7 +46,9 @@ function validateSource(source: AppAuthorizationCredentialSource): void {
   }
 
   if (!Buffer.isBuffer(source.storedValue) || source.storedValue.length === 0) {
-    throw new Error("Authorization credentials require their original stored CMM bytes.");
+    throw new Error(
+      "Authorization credentials require their original stored CMM bytes."
+    );
   }
 }
 
@@ -89,10 +93,8 @@ export function decodeAppAuthorizationRecords(
         record = AuthorizationCredential.fromCredential(credential);
         break;
       case AuthorizationStorageBindingCredential.CREDENTIAL_KEY:
-        record = AuthorizationStorageBindingCredential.fromCredential(credential);
-        break;
-      case AuthorizationStorageKeyCredential.CREDENTIAL_KEY:
-        record = AuthorizationStorageKeyCredential.fromCredential(credential);
+        record =
+          AuthorizationStorageBindingCredential.fromCredential(credential);
         break;
       default:
         continue;
@@ -107,36 +109,46 @@ export function decodeAppAuthorizationRecords(
 export interface DelegatedAppAuthorizationOptions {
   /** Complete effective records; never merge independently aggregated height windows. */
   records: SourcedAppAuthorizationRecord[];
+  /** Trusted network root used when a grant omits its signing system. */
+  rootSystemID?: string;
   user: AppAuthorizationIdentity;
   /** These bindings must come from the verified envelope, not request display data. */
   delegate: AppAuthorizationIdentity;
   appID: string;
   /** Assert current effective delegator CMM has no unsupported profile marker. */
-  verifyDelegatorProfile: (delegator: AppAuthorizationIdentity) => Promise<void>;
+  verifyDelegatorProfile: (
+    delegator: AppAuthorizationIdentity
+  ) => Promise<void>;
   /** Check current independent user control, dependencies, profile and content freshness. */
   verifyUserControl: (user: AppAuthorizationIdentity) => Promise<boolean>;
-  /** Verify the same request against this grant's own original/current signer policy. */
-  verifyAuthority: (grant: AuthorizationCredential) => Promise<boolean>;
+  /** Verify D's signature and A's current state against this grant's approved revisions. */
+  verifyAuthority: (
+    grant: AuthorizationCredential
+  ) => Promise<ResolvedAppAuthorizationIdentities | undefined>;
   /**
-   * Check current S is active and 1-of-N, retains the selected independent user
-   * key and applicable app keys, and has usable user-controlled R/C dependencies.
-   * Resolve S/R/C on binding.storageSystemID, even if U is on another system.
+   * Check current S is confirmed, active and 1-of-N, retains applicable app
+   * keys, and has a usable user key independent of every approved app key.
+   * Check current R/C control and dependencies on binding.data.storageSystemID,
+   * even if U is on another system.
    */
   verifyStorageControl: (
     binding: AuthorizationStorageBindingCredential,
-    keys: AuthorizationStorageKeyCredential[]
+    appKeyIDs: string[]
   ) => Promise<boolean>;
 }
 
 /**
  * Check the public half of a stored relationship against fresh RPC state.
- * Wallet ownership of the user key and R/C (including their dependencies) is a
- * separate required check; a matching public address does not prove control.
+ * User keys and R/C are current wallet policy, not pinned credential fields.
+ * Their independent usability and control (including authority dependencies)
+ * remain a separate required wallet check. For an omitted storage system, pass
+ * the resolved grant system, or the trusted network root if no grant exists.
  */
 export function verifyAppAuthorizationStorageState(
   binding: AuthorizationStorageBindingCredential,
-  keys: AuthorizationStorageKeyCredential[],
-  current: IdentityRevision
+  appKeyIDs: string[],
+  current: IdentityRevision,
+  defaultSystemID?: string
 ): boolean {
   try {
     binding.toPayload();
@@ -144,45 +156,27 @@ export function verifyAppAuthorizationStorageState(
 
     const primaryKeys = validateIdentityRevision(current, {
       identityID: data.storageID,
-      systemID: data.storageSystemID,
+      systemID: binding.getSystemID(defaultSystemID),
     });
 
     if (
       current.status !== "active" ||
+      current.blockheight === 0 ||
       current.identity.minimumsignatures !== 1 ||
-      current.identity.revocationauthority !== data.revocationID ||
-      current.identity.recoveryauthority !== data.recoveryID ||
-      data.storageID === data.revocationID ||
-      data.storageID === data.recoveryID ||
-      keys.length !== data.keyCount
+      !Array.isArray(appKeyIDs) ||
+      !appKeyIDs.length
     ) {
       return false;
     }
 
-    const userKeyID = data.userKeyID.toLowerCase();
-    const appKeyIDs = new Set<string>();
-    const keyIndices = new Set<number>();
+    const unique = new Set<string>();
 
-    if (!primaryKeys.has(userKeyID)) return false;
-
-    for (const key of keys) {
-      key.toPayload();
-      const keyID = key.data.keyID.toLowerCase();
-
-      if (
-        key.data.grantID.toLowerCase() !== data.grantID.toLowerCase() ||
-        key.data.relationshipIndex !== data.relationshipIndex ||
-        key.data.keyIndex >= data.keyCount ||
-        keyIndices.has(key.data.keyIndex) ||
-        appKeyIDs.has(keyID) ||
-        keyID === userKeyID ||
-        !primaryKeys.has(keyID)
-      ) {
+    for (const key of appKeyIDs) {
+      const keyID = normalizeFixedLengthHex(key, HASH160_BYTE_LENGTH);
+      if (unique.has(keyID) || !primaryKeys.has(keyID)) {
         return false;
       }
-
-      keyIndices.add(key.data.keyIndex);
-      appKeyIDs.add(keyID);
+      unique.add(keyID);
     }
 
     return true;
@@ -207,12 +201,22 @@ export async function verifyDelegatedAppAuthorization(
   options: DelegatedAppAuthorizationOptions
 ): Promise<SourcedAppAuthorizationRecord<AuthorizationCredential> | undefined> {
   // Snapshot before any callback can await or mutate caller-owned records.
-  const { records, user, delegate, appID } = snapshotRequestValue(options);
-  const { verifyDelegatorProfile, verifyUserControl, verifyAuthority, verifyStorageControl } = options;
+  const { records, user, delegate, appID, rootSystemID } =
+    snapshotRequestValue(options);
+  const {
+    verifyDelegatorProfile,
+    verifyUserControl,
+    verifyAuthority,
+    verifyStorageControl,
+  } = options;
 
   try {
     for (const address of [
-      user.systemID, user.identityID, delegate.systemID, delegate.identityID, appID,
+      user.systemID,
+      user.identityID,
+      delegate.systemID,
+      delegate.identityID,
+      appID,
     ]) {
       decodeDestination(address, I_ADDR_VERSION);
     }
@@ -228,11 +232,14 @@ export async function verifyDelegatedAppAuthorization(
 
     // Profile policy is checked once at the final boundary below, after wallet
     // callbacks. An earlier complete content read would immediately be repeated.
-    if (await verifyUserControl(snapshotRequestValue(user)) !== true) return undefined;
+    if ((await verifyUserControl(snapshotRequestValue(user))) !== true)
+      return undefined;
 
     // Never let a management record from another U or system complete a grant.
-    const sourcedRecords = records.filter(({ source }) =>
-      source.identityID === user.identityID && source.systemID === user.systemID
+    const sourcedRecords = records.filter(
+      ({ source }) =>
+        source.identityID === user.identityID &&
+        source.systemID === user.systemID
     );
 
     for (const { record, source } of sourcedRecords) {
@@ -240,78 +247,130 @@ export async function verifyDelegatedAppAuthorization(
       record.toPayload();
     }
 
+    // Explicit and omitted systems describe the same approval when they resolve
+    // to the same chain. Compare canonical copies without changing stored data.
+    const grantPayload = (record: AuthorizationCredential) =>
+      JSON.stringify(
+        new AuthorizationCredential({
+          ...record.data,
+          signingSystemID: record.getSystemID(
+            rootSystemID ?? delegate.systemID
+          ),
+        }).toPayload()
+      );
+
     const grants = sourcedRecords.filter(
-      (entry): entry is SourcedAppAuthorizationRecord<AuthorizationCredential> =>
+      (
+        entry
+      ): entry is SourcedAppAuthorizationRecord<AuthorizationCredential> =>
         entry.record instanceof AuthorizationCredential &&
-        entry.record.data.signingSystemID === delegate.systemID &&
-        entry.record.data.delegateID === delegate.identityID &&
-        entry.record.data.appID === appID
+        entry.record.getSystemID(rootSystemID ?? delegate.systemID) ===
+          delegate.systemID
     );
 
     for (const grant of grants) {
       const grantID = grant.record.data.grantID.toLowerCase();
-      const payload = JSON.stringify(grant.record.toPayload());
+      const payload = grantPayload(grant.record);
       const sameGrant = sourcedRecords.filter(
         ({ record }) => record.data.grantID.toLowerCase() === grantID
       );
 
       // Multiple stored copies are allowed, but one ID cannot describe competing
       // approvals. Preserve all copies in the decoded index for later deletion.
-      if (sameGrant.some(({ record }) =>
-        record instanceof AuthorizationCredential &&
-        JSON.stringify(record.toPayload()) !== payload
-      )) {
+      if (
+        sameGrant.some(
+          ({ record }) =>
+            record instanceof AuthorizationCredential &&
+            grantPayload(record) !== payload
+        )
+      ) {
         continue;
       }
 
       const storageRecords = sameGrant
         .map(({ record }) => record)
-        .filter((record): record is AuthorizationStorageRecord =>
-          record instanceof AuthorizationStorageBindingCredential ||
-          record instanceof AuthorizationStorageKeyCredential
+        .filter(
+          (record): record is AuthorizationStorageBindingCredential =>
+            record instanceof AuthorizationStorageBindingCredential
         );
 
-      if (!verifyAppAuthorizationStorageManifest(grant.record, storageRecords)) {
+      if (
+        !verifyAppAuthorizationStorageManifest(
+          grant.record,
+          storageRecords,
+          rootSystemID ?? delegate.systemID
+        )
+      ) {
         continue;
       }
 
-      const bindings = new Map<number, AuthorizationStorageBindingCredential>();
-      const keys = new Map<string, AuthorizationStorageKeyCredential>();
-
-      for (const record of storageRecords) {
-        if (record instanceof AuthorizationStorageBindingCredential) {
-          bindings.set(record.data.relationshipIndex, record);
-        } else {
-          keys.set(record.recordID, record);
-        }
-      }
+      // Wallet callbacks receive an explicit chain, while decoded records retain
+      // their original omission for serialization and exact encrypted removal.
+      const bindings = new Map(
+        storageRecords.map((record) => [
+          record.data.relationshipIndex,
+          new AuthorizationStorageBindingCredential({
+            ...record.data,
+            storageSystemID: record.getSystemID(delegate.systemID),
+          }),
+        ])
+      );
 
       // The manifest proves record completeness, not relationship suitability.
-      if ([...bindings.values()].some(({ data }) =>
-        data.storageSystemID !== delegate.systemID ||
-        data.storageID === user.identityID ||
-        data.storageID === data.revocationID ||
-        data.storageID === data.recoveryID
-      )) {
+      if (
+        [...bindings.values()].some(
+          ({ data }) =>
+            data.storageSystemID !== delegate.systemID ||
+            data.storageID === user.identityID
+        )
+      ) {
         continue;
       }
 
       let storageValid = true;
 
       try {
-        if (await verifyAuthority(snapshotRequestValue(grant.record)) !== true) {
+        const evidence = await verifyAuthority(
+          snapshotRequestValue(grant.record)
+        );
+        if (
+          !evidence ||
+          evidence.appID !== appID ||
+          evidence.delegateID !== delegate.identityID
+        )
           continue;
-        }
+
+        const approved = grant.record.data;
+        const matches = (
+          revision: IdentityRevision,
+          reference: typeof approved.delegateRevision
+        ) =>
+          revision.txid.toLowerCase() === reference.txid.toLowerCase() &&
+          revision.vout === reference.vout;
+        if (
+          !matches(evidence.delegate, approved.delegateRevision) ||
+          !matches(evidence.delegator, approved.delegatorRevision) ||
+          evidence.delegate.status !== "active" ||
+          evidence.delegator.status !== "active"
+        )
+          continue;
+
+        // IDs and keys come from the verified defining outputs, never from
+        // caller-provided display metadata or separately supplied key records.
+        const appKeyIDs = [
+          ...validateIdentityRevision(evidence.delegate, delegate),
+        ];
+        validateIdentityRevision(evidence.delegator, {
+          identityID: appID,
+          systemID: delegate.systemID,
+        });
 
         for (const binding of bindings.values()) {
-          const relationshipKeys = [...keys.values()].filter(
-            ({ data }) => data.relationshipIndex === binding.data.relationshipIndex
-          );
-
-          if (await verifyStorageControl(
-            snapshotRequestValue(binding),
-            snapshotRequestValue(relationshipKeys)
-          ) !== true) {
+          if (
+            (await verifyStorageControl(snapshotRequestValue(binding), [
+              ...appKeyIDs,
+            ])) !== true
+          ) {
             storageValid = false;
             break;
           }
@@ -325,7 +384,10 @@ export async function verifyDelegatedAppAuthorization(
       if (storageValid) {
         // Wallet/control callbacks may await user interaction or RPC work.
         // Failure here rejects the entire operation, not just this candidate.
-        await verifyDelegatorProfile({ identityID: appID, systemID: delegate.systemID });
+        await verifyDelegatorProfile({
+          identityID: appID,
+          systemID: delegate.systemID,
+        });
         return grant;
       }
     }

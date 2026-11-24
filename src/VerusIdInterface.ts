@@ -134,13 +134,14 @@ import {
   validateAppAuthorizationRequest,
   validateAppAuthorizationResponse,
 } from "./authorization/handshake";
+import { resolveAppAuthorizationIdentities } from "./authorization/identities";
 import {
   inspectAuthorizationSigners,
+  verifyAppDelegatorState,
 } from "./authorization/authority";
 import {
   getIdentityPrimaryKeyIDs,
   loadIdentityRevision,
-  loadIdentityRevisionAtOutpoint,
 } from "./identity/identityAuthority";
 import { recoverIdentitySignatureSigners } from "./identity/signatures";
 import {
@@ -3296,8 +3297,8 @@ class VerusIdInterface {
         delegate: context.delegate,
         appID: request.appOrDelegatorID!.toIAddress(),
         verifyDelegatorProfile: async delegator => {
-          // The profile read follows every asynchronous handler freshness check,
-          // so a profile introduced during that check cannot be overlooked.
+          // Reuse this phase's effective profile. The final read-scope check
+          // rejects any identity update made during asynchronous wallet work.
           if (retained.verifyFreshness &&
               await retained.verifyFreshness(snapshotRequestValue(request)) !== true) {
             throw new Error("Delegated request freshness check failed.");
@@ -3306,13 +3307,24 @@ class VerusIdInterface {
           await assertAppDelegatorProfileSupportedV1(context.source, delegator);
         },
         verifyAuthority: async credential => {
-          const original = await loadIdentityRevisionAtOutpoint(
-            context.source, context.delegate, credential.data.originalRevision
-          );
-
-          return inspectAuthorizationSigners(
-            request, context.signedIdentity, context.currentIdentity, original
-          ).valid;
+          const appID = request.appOrDelegatorID!.toIAddress();
+          // Resolve immutable approval evidence alongside the current profile.
+          // The scope shares reads across candidates and checks freshness once.
+          const [identities, currentDelegator] = await Promise.all([
+            resolveAppAuthorizationIdentities(
+              { ...context.source, rootSystemID: retained.rootSystemID },
+              credential
+            ),
+            assertAppDelegatorProfileSupportedV1(context.source, {
+              identityID: appID, systemID: context.delegate.systemID,
+            }),
+          ]);
+          if (identities.delegateID !== context.delegate.identityID ||
+              identities.appID !== appID) return undefined;
+          return verifyAppDelegatorState(identities.delegator, currentDelegator) &&
+            inspectAuthorizationSigners(
+              request, context.signedIdentity, context.currentIdentity, identities.delegate
+            ).valid ? identities : undefined;
         },
       });
 
@@ -3322,7 +3334,8 @@ class VerusIdInterface {
       return isUnexpired() && this.interface === rpc &&
         rpc.chain === configuredChain && envelope.toBuffer().equals(request.toBuffer()) &&
         options.user.identityID === retained.user.identityID &&
-        options.user.systemID === retained.user.systemID;
+        options.user.systemID === retained.user.systemID &&
+        options.rootSystemID === retained.rootSystemID;
     } catch (error) {
       if (error instanceof UnsupportedDelegatorProfileError) throw error;
       return false;

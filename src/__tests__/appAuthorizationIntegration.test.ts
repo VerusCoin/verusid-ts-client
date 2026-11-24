@@ -1,10 +1,12 @@
 import BN from "bn.js";
 import { createCipheriv, createDecipheriv, randomBytes } from "crypto";
-import { ECPair, networks } from "@bitgo/utxo-lib";
+import { ECPair, networks, Transaction } from "@bitgo/utxo-lib";
 import {
   AppAuthorizationOutcome,
   AppAuthorizationResponseOrdinalVDXFObject,
   AuthorizationCredential,
+  DEFAULT_VERUS_CHAINID,
+  TESTNET_VERUS_CHAINID,
   CompactIAddressObject,
   DataDescriptor,
   DataDescriptorKey,
@@ -15,6 +17,10 @@ import {
   GenericRequest,
   GenericResponse,
   I_ADDR_VERSION,
+  Identity,
+  IdentityScript,
+  nameAndParentAddrToIAddr,
+  IDENTITY_FLAG_REVOKED,
   RecipientConstraint,
   SaplingPaymentAddress,
   UnsupportedDelegatorProfileError,
@@ -31,6 +37,7 @@ import {
   createAppAuthorizationResponse,
 } from "../authorization/handshake";
 import { decodeAppAuthorizationRecords } from "../authorization/grants";
+import { resolveAppAuthorizationIdentities } from "../authorization/identities";
 import { TEST_SAPLING_ADDR } from "./fixtures/genericenvelope";
 
 const NOW = 1800000000;
@@ -41,8 +48,8 @@ const READ_BLOCK_HASH = "aa".repeat(32);
 const identityAddress = (value: number) =>
   toBase58Check(Buffer.alloc(20, value), I_ADDR_VERSION);
 const SYSTEM = identityAddress(1);
-const APP = identityAddress(2);
-const DELEGATE = identityAddress(3);
+const APP = nameAndParentAddrToIAddr("app", SYSTEM);
+const DELEGATE = nameAndParentAddrToIAddr("delegate", SYSTEM);
 const USER = { systemID: identityAddress(4), identityID: identityAddress(5) };
 const KEY = ECPair.fromPrivateKeyBuffer(Buffer.alloc(32, 1), networks.verus);
 const NEW_KEY = ECPair.fromPrivateKeyBuffer(
@@ -55,12 +62,12 @@ function identity(
   height = SIGNED_HEIGHT,
   keys = [KEY.getAddress()]
 ) {
-  return {
+  const revision = {
     identity: {
       version: 3,
       flags: 0,
       identityaddress: id,
-      name: "fixture",
+      name: id === APP ? "app" : id === DELEGATE ? "delegate" : "fixture",
       parent: SYSTEM,
       systemid: SYSTEM,
       primaryaddresses: keys,
@@ -77,6 +84,18 @@ function identity(
     cansignfor: false,
     canspendfor: false,
   };
+  // Real defining bytes let grant reconstruction prove both identity IDs.
+  if (id === APP || id === DELEGATE) revision.txid = definingTransaction(revision).getId();
+  return revision;
+}
+
+function definingTransaction(revision: any): any {
+  const tx = new Transaction(networks.verus);
+  tx.version = 1;
+  tx.locktime = revision.blockheight;
+  tx.addInput(Buffer.alloc(32, 7), 0);
+  tx.addOutput(IdentityScript.fromIdentity(Identity.fromJson(revision.identity)).toBuffer(), 0);
+  return tx;
 }
 
 function fixture(system = SYSTEM, signer = DELEGATE) {
@@ -85,12 +104,26 @@ function fixture(system = SYSTEM, signer = DELEGATE) {
   const current = identity(signer);
   const original = identity(signer, ORIGINAL_HEIGHT);
   const app = identity(APP);
+  const approvedApp = identity(APP, ORIGINAL_HEIGHT);
   const effectiveCmm: Record<string, unknown> = {};
+  const transactions = new Map(
+    [original, approvedApp, app].map(revision => [revision.txid, definingTransaction(revision).toHex()])
+  );
+  client.interface.getRawTransaction = jest.fn(async (txid: string) => ({
+    result: {
+      hex: transactions.get(txid),
+      txid,
+      height: [original, approvedApp, app].find(revision => revision.txid === txid)?.blockheight,
+      blockhash: READ_BLOCK_HASH,
+      confirmations: 1,
+    },
+    error: null,
+  })) as any;
   client.interface.getIdentity = jest.fn(
     async (id: string, height?: number) => ({
       result:
         id === APP
-          ? app
+          ? height === ORIGINAL_HEIGHT ? approvedApp : app
           : id !== signer
           ? identity(id)
           : height === ORIGINAL_HEIGHT
@@ -124,18 +157,19 @@ function fixture(system = SYSTEM, signer = DELEGATE) {
     error: null,
   })) as any;
 
-  return { client, signed, current, original, app, effectiveCmm };
+  return { client, signed, current, original, app, approvedApp, effectiveCmm };
 }
 
 async function request(
   client: VerusIdInterface,
   signed: ReturnType<typeof identity>,
   bootstrap = true,
-  recipientConstraints?: RecipientConstraint[]
+  recipientConstraints?: RecipientConstraint[],
+  signingSystemID = SYSTEM
 ) {
   const envelope = createAppAuthorizationRequest({
     appID: APP,
-    delegate: { systemID: SYSTEM, identityID: DELEGATE },
+    delegate: { systemID: signingSystemID, identityID: DELEGATE },
     requestID: identityAddress(6),
     createdAt: new BN(NOW),
     expiryTime: new BN(NOW + 3600),
@@ -166,12 +200,13 @@ function approval(
     flags: AuthorizationCredential.FLAGS_NONE,
     grantID: "ab".repeat(32),
     signingSystemID: SYSTEM,
-    appID: APP,
-    delegateID: DELEGATE,
-    originalRevision: {
-      lookupHeight: ORIGINAL_HEIGHT,
+    delegateRevision: {
       txid: original.txid,
       vout: original.vout,
+    },
+    delegatorRevision: {
+      txid: identity(APP, ORIGINAL_HEIGHT).txid,
+      vout: 0,
     },
   });
 
@@ -276,6 +311,54 @@ describe("delegated handler admission", () => {
     ).toBe(false);
   });
 
+  test.each([DEFAULT_VERUS_CHAINID, TESTNET_VERUS_CHAINID])(
+    "verifies omitted grant systems with the configured network root %s",
+    async (rootSystemID) => {
+      const f = fixture(rootSystemID);
+      const envelope = await request(
+        f.client,
+        f.signed,
+        false,
+        undefined,
+        rootSystemID
+      );
+      const options = approval(f.original);
+      options.rootSystemID = rootSystemID;
+      (
+        options.records[0].record as AuthorizationCredential
+      ).data.signingSystemID = undefined;
+      expect(
+        await f.client.verifyDelegatedGenericRequest(envelope, options)
+      ).toBe(true);
+      expect(
+        (options.records[0].record as AuthorizationCredential).data
+          .signingSystemID
+      ).toBeUndefined();
+
+      options.rootSystemID =
+        rootSystemID === DEFAULT_VERUS_CHAINID
+          ? TESTNET_VERUS_CHAINID
+          : DEFAULT_VERUS_CHAINID;
+      expect(
+        await f.client.verifyDelegatedGenericRequest(envelope, options)
+      ).toBe(false);
+    }
+  );
+
+  test("rejects a network context changed during asynchronous wallet checks", async () => {
+    const f = fixture();
+    const envelope = await request(f.client, f.signed, false);
+    const options = approval(f.original);
+    options.rootSystemID = TESTNET_VERUS_CHAINID;
+    options.verifyUserControl = async () => {
+      options.rootSystemID = DEFAULT_VERUS_CHAINID;
+      return true;
+    };
+    expect(
+      await f.client.verifyDelegatedGenericRequest(envelope, options)
+    ).toBe(false);
+  });
+
   test("deleted or mismatched grants do not fall back to ordinary signature validity", async () => {
     const f = fixture();
     const envelope = await request(f.client, f.signed, false);
@@ -363,6 +446,107 @@ describe("delegated handler admission", () => {
   });
 });
 
+describe("delegator state in request admission", () => {
+  test("rejects an initially revoked app without requiring its signature", async () => {
+    const f = fixture();
+    const envelope = await request(f.client, f.signed);
+    f.app.status = "revoked";
+    f.app.identity.flags = IDENTITY_FLAG_REVOKED.toNumber();
+
+    expect(await f.client.verifyGenericRequest(envelope)).toBe(false);
+  });
+
+  test.each(["revoked", "removedKey", "raisedThreshold", "missingRevision"])(
+    "rejects a delegated request after the app policy becomes %s",
+    async (failure) => {
+      const f = fixture();
+      const envelope = await request(f.client, f.signed, false);
+      const options = approval(f.original);
+
+      if (failure === "revoked") {
+        f.app.status = "revoked";
+        f.app.identity.flags = IDENTITY_FLAG_REVOKED.toNumber();
+      }
+      if (failure === "removedKey")
+        f.app.identity.primaryaddresses = [NEW_KEY.getAddress()];
+      if (failure === "raisedThreshold") {
+        f.app.identity.primaryaddresses.push(NEW_KEY.getAddress());
+        f.app.identity.minimumsignatures = 2;
+      }
+      if (failure === "missingRevision") {
+        (
+          options.records[0].record as AuthorizationCredential
+        ).data.delegatorRevision.txid = "ff".repeat(32);
+        f.client.interface.request = jest.fn(async () => ({
+          result: { history: [] },
+          error: null,
+        })) as any;
+      }
+
+      expect(
+        await f.client.verifyDelegatedGenericRequest(envelope, options)
+      ).toBe(false);
+    }
+  );
+
+  test("accepts an app update retaining the approved policy and resolves its exact saved revision", async () => {
+    const f = fixture();
+    const envelope = await request(f.client, f.signed, false);
+    f.app.identity.primaryaddresses.push(NEW_KEY.getAddress());
+    f.app.identity.revocationauthority = USER.identityID;
+    f.app.identity.recoveryauthority = USER.identityID;
+
+    expect(
+      await f.client.verifyDelegatedGenericRequest(
+        envelope,
+        approval(f.original)
+      )
+    ).toBe(true);
+    expect(f.client.interface.getIdentity).toHaveBeenCalledWith(
+      APP,
+      ORIGINAL_HEIGHT
+    );
+  });
+
+  test("resolves an unchanged app at its approved height without scanning history", async () => {
+    const f = fixture();
+    const envelope = await request(f.client, f.signed, false);
+    const options = approval(f.original);
+    (
+      options.records[0].record as AuthorizationCredential
+    ).data.delegatorRevision = {
+      txid: f.app.txid,
+      vout: f.app.vout,
+    };
+
+    expect(
+      await f.client.verifyDelegatedGenericRequest(envelope, options)
+    ).toBe(true);
+    expect(f.client.interface.getIdentity).toHaveBeenCalledWith(
+      APP,
+      SIGNED_HEIGHT
+    );
+    expect(f.client.interface.getIdentity).not.toHaveBeenCalledWith(
+      APP,
+      ORIGINAL_HEIGHT
+    );
+  });
+
+  test("does not admit a changed current app after the final freshness callback", async () => {
+    const f = fixture();
+    const envelope = await request(f.client, f.signed, false);
+    const options = approval(f.original);
+    options.verifyFreshness = async () => {
+      f.app.identity.primaryaddresses = [NEW_KEY.getAddress()];
+      f.app.txid = "ff".repeat(32);
+      return true;
+    };
+
+    expect(
+      await f.client.verifyDelegatedGenericRequest(envelope, options)
+    ).toBe(false);
+  });
+});
 describe("future delegator profile compatibility", () => {
   test.each([
     { description: "empty", value: [] },
@@ -445,14 +629,13 @@ describe("future delegator profile compatibility", () => {
     const options = approval(f.original);
     options.verifyFreshness = async () => {
       f.effectiveCmm[DELEGATOR_PROFILE_VDXF_KEY.vdxfid] = [];
+      // Changing effective content requires an identity update. The phase shares
+      // its content read and detects the new outpoint in its final state check.
+      f.app.txid = "ff".repeat(32);
       return true;
     };
 
-    await expect(
-      f.client.verifyDelegatedGenericRequest(envelope, options)
-    ).rejects.toMatchObject({
-      code: "UNSUPPORTED_DELEGATOR_PROFILE",
-    });
+    expect(await f.client.verifyDelegatedGenericRequest(envelope, options)).toBe(false);
   });
 
   test("ignores unrelated outer keys and nested profile-shaped content", async () => {
@@ -1052,34 +1235,65 @@ describe("signed completion correlation", () => {
 
 describe("authorization transport budgets", () => {
   test.each([
-    { bootstrap: true, commands: 12, batches: 5 },
-    { bootstrap: false, commands: 14, batches: 6 },
-  ])("batches admission and downloads each profile once (bootstrap=$bootstrap)", async budget => {
-    const f = fixture();
-    const envelope = await request(f.client, f.signed, budget.bootstrap);
-    const commands: string[] = [];
-    const batches: string[][] = [];
-    (f.client.interface as any).requestMany = async (requests: any[]) => {
-      batches.push(requests.map(request => request.cmd));
-      return Promise.all(requests.map(request => {
-        commands.push(request.cmd);
-        const method = ["getIdentity", "getInfo", "getBlock", "getIdentityContent"].find(
-          name => name.toLowerCase() === request.cmd
-        )!;
-        return (f.client.interface as any)[method](...request.getParams());
-      }));
-    };
-    const valid = budget.bootstrap
-      ? await f.client.verifyGenericRequest(envelope)
-      : await f.client.verifyDelegatedGenericRequest(envelope, approval(f.original));
-    expect(valid).toBe(true);
-    expect(commands).toHaveLength(budget.commands);
-    expect(batches).toHaveLength(budget.batches);
-    expect(commands.filter(method => method === "getidentitycontent")).toHaveLength(1);
-    expect(batches[batches.length - 1]).toContain("getinfo");
-    expect(batches[batches.length - 1]).toContain("getidentity");
-    expect(batches[batches.length - 1]).toContain("getblock");
-  });
+    { bootstrap: true, changedApp: false, commands: 12, batches: 5 },
+    { bootstrap: false, changedApp: false, commands: 20, batches: 6 },
+    { bootstrap: false, changedApp: true, commands: 20, batches: 6 },
+  ])(
+    "batches admission with cached definitions and downloads each profile once (bootstrap=$bootstrap, changedApp=$changedApp)",
+    async (budget) => {
+      const f = fixture();
+      const envelope = await request(f.client, f.signed, budget.bootstrap);
+      const commands: string[] = [];
+      const batches: string[][] = [];
+      (f.client.interface as any).requestMany = async (requests: any[]) => {
+        batches.push(requests.map((request) => request.cmd));
+        return Promise.all(
+          requests.map((request) => {
+            commands.push(request.cmd);
+            const method = [
+              "getIdentity",
+              "getInfo",
+              "getBlock",
+              "getIdentityContent",
+              "getRawTransaction",
+            ].find((name) => name.toLowerCase() === request.cmd)!;
+            return (f.client.interface as any)[method](...request.getParams());
+          })
+        );
+      };
+      const options = approval(f.original);
+      if (!budget.changedApp) {
+        (
+          options.records[0].record as AuthorizationCredential
+        ).data.delegatorRevision = {
+          txid: f.app.txid,
+          vout: f.app.vout,
+        };
+      }
+      // Definition bytes are immutable and shared across requests; measure the
+      // ordinary warm path separately from resolver cold-cache coverage.
+      if (!budget.bootstrap) {
+        await resolveAppAuthorizationIdentities(
+          { rpc: f.client.interface, systemID: SYSTEM },
+          options.records[0].record as AuthorizationCredential
+        );
+        commands.length = 0;
+        batches.length = 0;
+      }
+      const valid = budget.bootstrap
+        ? await f.client.verifyGenericRequest(envelope)
+        : await f.client.verifyDelegatedGenericRequest(envelope, options);
+      expect(valid).toBe(true);
+      expect(commands).toHaveLength(budget.commands);
+      expect(batches).toHaveLength(budget.batches);
+      expect(
+        commands.filter((method) => method === "getidentitycontent")
+      ).toHaveLength(1);
+      expect(batches[batches.length - 1]).toContain("getinfo");
+      expect(batches[batches.length - 1]).toContain("getidentity");
+      expect(batches[batches.length - 1]).toContain("getblock");
+    }
+  );
 
   test("bootstrap expiry is checked again after the final network batch", async () => {
     const f = fixture();
@@ -1092,7 +1306,8 @@ describe("authorization transport budgets", () => {
     }) as any;
     const getInfo = f.client.interface.getInfo;
     f.client.interface.getInfo = (async () => {
-      if (contentRead) (Date.now as jest.Mock).mockReturnValue((NOW + 3601) * 1000);
+      if (contentRead)
+        (Date.now as jest.Mock).mockReturnValue((NOW + 3601) * 1000);
       return getInfo();
     }) as any;
     expect(await f.client.verifyGenericRequest(envelope)).toBe(false);

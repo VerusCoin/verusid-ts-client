@@ -169,3 +169,36 @@ export function inspectAuthorizationSigners(
     eligibleSigners >= requiredSignatures;
   return evidence;
 }
+
+/**
+ * Preserve every signing possibility approved for the delegator. There is no
+ * delegator signature in a handshake, so no actual signer subset can be known:
+ * retaining all approved keys and not raising the approved threshold is the
+ * conservative equivalent of checking any initially valid signature today.
+ * Unrelated identity fields and the current outpoint do not pin the approval.
+ */
+export function verifyAppDelegatorState(
+  original: IdentityRevision,
+  current: IdentityRevision
+): boolean {
+  try {
+    const binding = {
+      identityID: original.identity.identityaddress!,
+      systemID: original.systemID,
+    };
+    const approvedKeys = validateIdentityRevision(original, binding);
+    const currentKeys = validateIdentityRevision(current, binding);
+
+    return (
+      original.blockheight > 0 &&
+      current.blockheight > 0 &&
+      original.status === "active" &&
+      current.status === "active" &&
+      current.identity.minimumsignatures <=
+        original.identity.minimumsignatures &&
+      [...approvedKeys].every((key) => currentKeys.has(key))
+    );
+  } catch {
+    return false;
+  }
+}

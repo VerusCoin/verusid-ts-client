@@ -1,12 +1,12 @@
-import { AppAuthorizationIdentity, AuthorizationCredentialData, GetIdentityResponse, Identity } from "verus-typescript-primitives";
+import { AppAuthorizationIdentity, AuthorizationIdentityRevision, GetIdentityResponse, Identity } from "verus-typescript-primitives";
 import { VerusdRpcInterface } from "verusd-rpc-ts-client";
 export declare const MAX_IDENTITY_PRIMARY_AUTHORITIES = 25;
 export declare const MAX_IDENTITY_SIGNATURE_THRESHOLD = 13;
 export type IdentityBinding = AppAuthorizationIdentity;
-export type IdentityRevisionReference = AuthorizationCredentialData["originalRevision"];
+export type IdentityRevisionReference = AuthorizationIdentityRevision;
 /** The system comes from the configured RPC connection, not request display data. */
 export interface IdentitySource {
-    rpc: Pick<VerusdRpcInterface, "chain" | "getIdentity" | "request">;
+    rpc: Pick<VerusdRpcInterface, "chain" | "getIdentity" | "getRawTransaction" | "request">;
     systemID: string;
 }
 /** Keep lookup-chain provenance separate from an identity's home systemid. */
@@ -29,5 +29,9 @@ export declare function getIdentityPrimaryKeyIDs(primaryAddresses: readonly stri
 export declare function validateIdentityRevision(revision: IdentityRevision, binding: IdentityBinding): Set<string>;
 /** Always fetch current state anew when height is omitted; no authority cache. */
 export declare function loadIdentityRevision(source: IdentitySource, binding: IdentityBinding, height?: number): Promise<IdentityRevision>;
-/** Resolve the approved outpoint exactly, including multiple updates in one block. */
+/**
+ * Resolve a confirmed outpoint exactly, including multiple updates in one block.
+ * Its current confirmation height is RPC evidence, never persisted grant policy.
+ * Pass the authorization read scope so this evidence joins the final check.
+ */
 export declare function loadIdentityRevisionAtOutpoint(source: IdentitySource, binding: IdentityBinding, original: IdentityRevisionReference): Promise<IdentityRevision>;

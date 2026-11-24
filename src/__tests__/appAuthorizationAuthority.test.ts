@@ -5,6 +5,9 @@ import {
   CompactIAddressObject,
   GenericRequest,
   IdentityID,
+  IDENTITY_FLAG_REVOKED,
+  IDENTITY_FLAG_LOCKED,
+  IDENTITY_FLAG_TOKENIZED_CONTROL,
   VerifiableSignatureData,
 } from "verus-typescript-primitives";
 import {
@@ -14,7 +17,7 @@ import {
   loadIdentityRevisionAtOutpoint,
   normalizeIdentityKeyID,
 } from "../identity/identityAuthority";
-import { inspectAuthorizationSigners } from "../authorization/authority";
+import { inspectAuthorizationSigners, verifyAppDelegatorState } from "../authorization/authority";
 
 const SYSTEM = new IdentityID(Buffer.alloc(20, 1)).toAddress()!;
 const DELEGATE = new IdentityID(Buffer.alloc(20, 2)).toAddress()!;
@@ -95,6 +98,10 @@ function signedRequest(signers: number[], signingKeys = keys): GenericRequest {
 function source(identity = revision(), history: any[] = []) {
   const rpc = {
     chain: SYSTEM,
+    getRawTransaction: jest.fn(async (txid: string) => ({
+      result: { txid, height: ORIGINAL_HEIGHT, confirmations: 1, blockhash: "ab".repeat(32) },
+      error: null,
+    })),
     getIdentity: jest.fn().mockResolvedValue({ result: identity, error: null }),
     request: jest.fn().mockResolvedValue({ result: { history }, error: null }),
   };
@@ -493,10 +500,9 @@ describe("authorization identity revision lookup", () => {
     expect(context.rpc.getIdentity).toHaveBeenCalledTimes(2);
   });
 
-  test("matches the exact outpoint returned at the recorded lookup height", async () => {
+  test("matches the exact outpoint returned at its current confirmation height", async () => {
     const context = source();
     const loaded = await loadIdentityRevisionAtOutpoint(context, binding, {
-      lookupHeight: ORIGINAL_HEIGHT,
       txid: ORIGINAL_TXID.toUpperCase(),
       vout: 1,
     });
@@ -519,7 +525,6 @@ describe("authorization identity revision lookup", () => {
       },
     ]);
     const loaded = await loadIdentityRevisionAtOutpoint(context, binding, {
-      lookupHeight: ORIGINAL_HEIGHT,
       txid: ORIGINAL_TXID,
       vout: 1,
     });
@@ -557,7 +562,6 @@ describe("authorization identity revision lookup", () => {
       const context = source({ ...revision(), txid: CURRENT_TXID }, entries);
       await expect(
         loadIdentityRevisionAtOutpoint(context, binding, {
-          lookupHeight: ORIGINAL_HEIGHT,
           txid: ORIGINAL_TXID,
           vout: 1,
         })
@@ -578,7 +582,6 @@ describe("authorization identity revision lookup", () => {
 
     await expect(
       loadIdentityRevisionAtOutpoint(context, binding, {
-        lookupHeight: ORIGINAL_HEIGHT,
         txid: ORIGINAL_TXID,
         vout: 1,
       })
@@ -616,10 +619,94 @@ describe("authorization identity revision lookup", () => {
     });
     await expect(
       loadIdentityRevisionAtOutpoint(context, binding, {
-        lookupHeight: ORIGINAL_HEIGHT,
         txid: ORIGINAL_TXID,
         vout: 1,
       })
     ).rejects.toThrow(/History unavailable/);
+  });
+});
+
+
+describe("delegator approval state", () => {
+  test("retains every approved key, rather than accepting an arbitrary overlapping signer", () => {
+    const original = revision([0, 1], 1);
+
+    expect(verifyAppDelegatorState(original, revision([0, 1], 1))).toBe(true);
+    expect(verifyAppDelegatorState(original, revision([0], 1))).toBe(false);
+    expect(verifyAppDelegatorState(original, revision([1], 1))).toBe(false);
+    expect(verifyAppDelegatorState(original, revision([0, 2], 1))).toBe(false);
+  });
+
+  test("allows added and reordered keys, equivalent PK/PKH encodings, and a lower threshold", () => {
+    const original = revision([0, 1], 2);
+    const current = revision([2, 1, 0], 1);
+    current.identity.primaryaddresses[2] = keys[0]
+      .getPublicKeyBuffer()
+      .toString("hex");
+    current.txid = CURRENT_TXID;
+    current.blockheight++;
+    current.vout++;
+
+    expect(verifyAppDelegatorState(original, current)).toBe(true);
+  });
+
+  test("rejects threshold increases without assuming more than the approved minimum signed", () => {
+    expect(
+      verifyAppDelegatorState(revision([0, 1], 1), revision([0, 1], 2))
+    ).toBe(false);
+    expect(verifyAppDelegatorState(revision([0], 1), revision([0, 1], 2))).toBe(
+      false
+    );
+  });
+
+  test("rejects revocation and permits recovery with an eligible current policy", () => {
+    const original = revision([0, 1], 1);
+    const current = revision([0, 1], 1);
+    current.status = "revoked";
+    current.identity.flags = IDENTITY_FLAG_REVOKED.toNumber();
+    expect(verifyAppDelegatorState(original, current)).toBe(false);
+    expect(verifyAppDelegatorState(current, original)).toBe(false);
+
+    current.status = "active";
+    current.identity.flags = 0;
+    expect(verifyAppDelegatorState(original, current)).toBe(true);
+  });
+
+  test("ignores recovery, revocation, private-address, content and unrelated flag changes", () => {
+    const original = revision([0, 1], 1);
+    const current = revision([0, 1], 1);
+    current.identity.revocationauthority = OTHER_SYSTEM;
+    current.identity.recoveryauthority = SYSTEM;
+    Object.assign(current.identity, {
+      privateaddress: "different private address",
+    });
+    current.identity.contentmap = { changed: "content" };
+    current.identity.contentmultimap = {};
+    current.identity.flags = IDENTITY_FLAG_LOCKED.or(
+      IDENTITY_FLAG_TOKENIZED_CONTROL
+    ).toNumber();
+    current.identity.timelock = 10;
+
+    expect(verifyAppDelegatorState(original, current)).toBe(true);
+  });
+
+  test.each([
+    "system",
+    "identity",
+    "unconfirmed",
+    "version",
+    "threshold",
+    "key",
+  ])("rejects an invalid %s revision", (failure) => {
+    const original = revision([0, 1], 1);
+    const current = revision([0, 1], 1);
+    if (failure === "system") current.systemID = OTHER_SYSTEM;
+    if (failure === "identity") current.identity.identityaddress = OTHER_SYSTEM;
+    if (failure === "unconfirmed") current.blockheight = 0;
+    if (failure === "version") current.identity.version = 100;
+    if (failure === "threshold") current.identity.minimumsignatures = 0;
+    if (failure === "key") current.identity.primaryaddresses = [SYSTEM];
+
+    expect(verifyAppDelegatorState(original, current)).toBe(false);
   });
 });

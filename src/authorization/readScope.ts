@@ -72,7 +72,12 @@ const READ_METHODS = new Set([
 
 // Track mutable responses for the final reread. Effective content uses the
 // separate revision observer above; nonverbose transaction bytes are immutable.
-const CURRENT_READ_METHODS = new Set(["getInfo", "getBlock", "getIdentity"]);
+const CURRENT_READ_METHODS = new Set([
+  "getInfo",
+  "getBlock",
+  "getIdentity",
+  "getRawTransaction",
+]);
 
 const IDENTITY_HISTORY_METHOD = "getidentityhistory";
 const RAW_TRANSACTION_VERBOSITY = 0;
@@ -127,6 +132,16 @@ function evidenceUnchanged(
         Number.isSafeInteger(current.longestchain) &&
         current.longestchain >= 0 &&
         current.longestchain <= current.blocks
+      );
+
+    case "getRawTransaction":
+      return (
+        current.txid === previous.txid &&
+        current.hex === previous.hex &&
+        current.blockhash === previous.blockhash &&
+        current.height === previous.height &&
+        Number.isSafeInteger(current.confirmations) &&
+        current.confirmations > 0
       );
 
     case "getBlock":
@@ -242,7 +257,16 @@ export function createAuthorizationReadScope<T extends RegistrationRpc>(
         const response = snapshotRequestValue(responses[index]);
 
         if (response.error || response.result == null) cache.delete(item.key);
-        else if (CURRENT_READ_METHODS.has(item.read[0])) {
+        else if (
+          CURRENT_READ_METHODS.has(item.read[0]) &&
+          // Rejected unconfirmed transactions are not authorization evidence.
+          // They must not prevent another grant or an unavailable grant's removal.
+          (item.read[0] !== "getRawTransaction" ||
+            ((item.read[2] ?? RAW_TRANSACTION_VERBOSITY) !==
+              RAW_TRANSACTION_VERBOSITY &&
+              Number.isSafeInteger(response.result.confirmations) &&
+              response.result.confirmations > 0))
+        ) {
           const previous = observations.get(item.key);
 
           if (previous && !evidenceUnchanged(previous, response))
@@ -302,19 +326,6 @@ export function createAuthorizationReadScope<T extends RegistrationRpc>(
       // original client as `this` so transport state stays on that client.
       if (typeof property === "string" && READ_METHODS.has(property)) {
         return (...args: any[]) => {
-          // Verbose transactions contain changing confirmation information and
-          // are not immutable byte reads. Their caller retains freshness checks.
-          if (
-            property === "getRawTransaction" &&
-            (args[1] ?? RAW_TRANSACTION_VERBOSITY) !== RAW_TRANSACTION_VERBOSITY
-          ) {
-            assertOpen();
-
-            return (
-              target.getRawTransaction as (...args: any[]) => Promise<Response>
-            ).apply(target, args);
-          }
-
           return read([property, ...args] as unknown as RegistrationRead);
         };
       }

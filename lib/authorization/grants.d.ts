@@ -1,6 +1,7 @@
-import { AppAuthorizationIdentity, AuthorizationCredential, AuthorizationStorageBindingCredential, AuthorizationStorageKeyCredential, AuthorizationStorageRecord, Credential } from "verus-typescript-primitives";
+import { AppAuthorizationIdentity, AuthorizationCredential, AuthorizationStorageBindingCredential, Credential } from "verus-typescript-primitives";
+import { ResolvedAppAuthorizationIdentities } from "./identities";
 import { IdentityRevision } from "../identity/identityAuthority";
-export type AppAuthorizationRecord = AuthorizationCredential | AuthorizationStorageRecord;
+export type AppAuthorizationRecord = AuthorizationCredential | AuthorizationStorageBindingCredential;
 /** Retain the exact encrypted CMM value; reserializing plaintext cannot identify a removal. */
 export interface AppAuthorizationCredentialSource extends AppAuthorizationIdentity {
     outerKey: string;
@@ -27,6 +28,8 @@ export declare function decodeAppAuthorizationRecords(entries: AppAuthorizationC
 export interface DelegatedAppAuthorizationOptions {
     /** Complete effective records; never merge independently aggregated height windows. */
     records: SourcedAppAuthorizationRecord[];
+    /** Trusted network root used when a grant omits its signing system. */
+    rootSystemID?: string;
     user: AppAuthorizationIdentity;
     /** These bindings must come from the verified envelope, not request display data. */
     delegate: AppAuthorizationIdentity;
@@ -35,21 +38,24 @@ export interface DelegatedAppAuthorizationOptions {
     verifyDelegatorProfile: (delegator: AppAuthorizationIdentity) => Promise<void>;
     /** Check current independent user control, dependencies, profile and content freshness. */
     verifyUserControl: (user: AppAuthorizationIdentity) => Promise<boolean>;
-    /** Verify the same request against this grant's own original/current signer policy. */
-    verifyAuthority: (grant: AuthorizationCredential) => Promise<boolean>;
+    /** Verify D's signature and A's current state against this grant's approved revisions. */
+    verifyAuthority: (grant: AuthorizationCredential) => Promise<ResolvedAppAuthorizationIdentities | undefined>;
     /**
-     * Check current S is active and 1-of-N, retains the selected independent user
-     * key and applicable app keys, and has usable user-controlled R/C dependencies.
-     * Resolve S/R/C on binding.storageSystemID, even if U is on another system.
+     * Check current S is confirmed, active and 1-of-N, retains applicable app
+     * keys, and has a usable user key independent of every approved app key.
+     * Check current R/C control and dependencies on binding.data.storageSystemID,
+     * even if U is on another system.
      */
-    verifyStorageControl: (binding: AuthorizationStorageBindingCredential, keys: AuthorizationStorageKeyCredential[]) => Promise<boolean>;
+    verifyStorageControl: (binding: AuthorizationStorageBindingCredential, appKeyIDs: string[]) => Promise<boolean>;
 }
 /**
  * Check the public half of a stored relationship against fresh RPC state.
- * Wallet ownership of the user key and R/C (including their dependencies) is a
- * separate required check; a matching public address does not prove control.
+ * User keys and R/C are current wallet policy, not pinned credential fields.
+ * Their independent usability and control (including authority dependencies)
+ * remain a separate required wallet check. For an omitted storage system, pass
+ * the resolved grant system, or the trusted network root if no grant exists.
  */
-export declare function verifyAppAuthorizationStorageState(binding: AuthorizationStorageBindingCredential, keys: AuthorizationStorageKeyCredential[], current: IdentityRevision): boolean;
+export declare function verifyAppAuthorizationStorageState(binding: AuthorizationStorageBindingCredential, appKeyIDs: string[], current: IdentityRevision, defaultSystemID?: string): boolean;
 /**
  * Find one complete grant whose authority and current control checks all pass.
  * This is deliberately separate from cryptographic envelope verification and

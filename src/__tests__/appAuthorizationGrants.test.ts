@@ -2,9 +2,10 @@ import { BN } from "bn.js";
 import {
   AuthorizationCredential,
   AuthorizationStorageBindingCredential,
-  AuthorizationStorageKeyCredential,
   ContentMultiMapRemove,
   Credential,
+  DEFAULT_VERUS_CHAINID,
+  TESTNET_VERUS_CHAINID,
   IDENTITY_FLAG_REVOKED,
   Identity,
   I_ADDR_VERSION,
@@ -28,6 +29,7 @@ const DELEGATE = { identityID: address(3), systemID: address(4) };
 const APP_ID = address(5);
 const GRANT_ID = "ab".repeat(32);
 const OUTER_KEY = address(6);
+const USER_KEY_ID = "11".repeat(20);
 
 function fixture(storage = false, grantID = GRANT_ID) {
   const binding = new AuthorizationStorageBindingCredential({
@@ -36,19 +38,9 @@ function fixture(storage = false, grantID = GRANT_ID) {
     relationshipIndex: 0,
     storageSystemID: DELEGATE.systemID,
     storageID: address(7),
-    userKeyID: "11".repeat(20),
-    revocationID: address(8),
-    recoveryID: address(9),
-    keyCount: 1,
   });
-  const key = new AuthorizationStorageKeyCredential({
-    version: AuthorizationStorageKeyCredential.VERSION_CURRENT,
-    grantID,
-    relationshipIndex: 0,
-    keyIndex: 0,
-    keyID: "22".repeat(20),
-  });
-  const management = storage ? [binding, key] : [];
+  const key = "22".repeat(20);
+  const management = storage ? [binding] : [];
   const grant = new AuthorizationCredential({
     version: AuthorizationCredential.VERSION_CURRENT,
     flags: storage
@@ -56,9 +48,8 @@ function fixture(storage = false, grantID = GRANT_ID) {
       : AuthorizationCredential.FLAGS_NONE,
     grantID,
     signingSystemID: DELEGATE.systemID,
-    appID: APP_ID,
-    delegateID: DELEGATE.identityID,
-    originalRevision: { lookupHeight: 10, txid: "33".repeat(32), vout: 1 },
+    delegateRevision: { txid: "33".repeat(32), vout: 1 },
+    delegatorRevision: { txid: "44".repeat(32), vout: 0 },
     storageManifestHash: storage
       ? deriveAppAuthorizationStorageManifest(management)
       : undefined,
@@ -68,6 +59,23 @@ function fixture(storage = false, grantID = GRANT_ID) {
     source: { ...USER, outerKey: OUTER_KEY, storedValue: Buffer.from([90, i]) },
   }));
   const records = decodeAppAuthorizationRecords(entries);
+  const authority = (identityID: string, txid: string, vout: number): IdentityRevision => ({
+    systemID: DELEGATE.systemID,
+    status: "active", blockheight: 10, txid, vout,
+    cansignfor: false, canspendfor: false,
+    identity: {
+      version: Identity.VERSION_CURRENT.toNumber(), flags: 0,
+      identityaddress: identityID, name: "authority", parent: DELEGATE.systemID,
+      minimumsignatures: 1,
+      primaryaddresses: [toBase58Check(Buffer.from(key, "hex"), R_ADDR_VERSION)],
+      revocationauthority: identityID, recoveryauthority: identityID,
+    },
+  });
+  const identities = {
+    appID: APP_ID, delegateID: DELEGATE.identityID,
+    delegate: authority(DELEGATE.identityID, grant.data.delegateRevision.txid, 1),
+    delegator: authority(APP_ID, grant.data.delegatorRevision.txid, 0),
+  };
   const options: DelegatedAppAuthorizationOptions = {
     records,
     user: { ...USER },
@@ -75,11 +83,11 @@ function fixture(storage = false, grantID = GRANT_ID) {
     appID: APP_ID,
     verifyDelegatorProfile: jest.fn(async () => {}),
     verifyUserControl: jest.fn(async () => true),
-    verifyAuthority: jest.fn(async () => true),
+    verifyAuthority: jest.fn(async () => identities),
     verifyStorageControl: jest.fn(async () => true),
   };
 
-  return { grant, binding, key, entries, records, options };
+  return { grant, binding, key, entries, records, options, identities };
 }
 
 describe("authorization credential decoding", () => {
@@ -92,10 +100,17 @@ describe("authorization credential decoding", () => {
     ]);
 
     f.entries[0].source.storedValue.fill(0);
-    (f.entries[0].credential.credential as any).a = address(20);
+    (f.entries[0].credential.credential as any).e[0] = "55".repeat(32);
 
     expect(decoded.source.storedValue).toEqual(stored);
-    expect((decoded.record as AuthorizationCredential).data.appID).toBe(APP_ID);
+    expect(decoded.record.toPayload()).toMatchObject({
+      e: ["33".repeat(32), 1],
+      o: ["44".repeat(32), 0],
+    });
+    expect((decoded.record as AuthorizationCredential).data.delegateRevision)
+      .toEqual(f.grant.data.delegateRevision);
+    expect((decoded.record as AuthorizationCredential).data.delegatorRevision)
+      .toEqual(f.grant.data.delegatorRevision);
     expect(ContentMultiMapRemove.removeStoredValue(
       decoded.source.outerKey, decoded.source.storedValue
     ).toBuffer()).toEqual(ContentMultiMapRemove.removeStoredValue(OUTER_KEY, stored).toBuffer());
@@ -170,7 +185,7 @@ describe("independent delegated grant checks", () => {
     const f = fixture();
     f.options.records.push(...fixture(false, "cd".repeat(32)).records);
     let profileAdded = false;
-    f.options.verifyAuthority = jest.fn(async () => { profileAdded = true; return true; });
+    f.options.verifyAuthority = jest.fn(async () => { profileAdded = true; return f.identities; });
     f.options.verifyDelegatorProfile = jest.fn(async () => {
       if (profileAdded) throw new UnsupportedDelegatorProfileError();
     });
@@ -209,7 +224,9 @@ describe("independent delegated grant checks", () => {
       if (mismatch === "app") f.options.appID = address(30);
 
       expect(await verifyDelegatedAppAuthorization(f.options)).toBeUndefined();
-      expect(f.options.verifyAuthority).not.toHaveBeenCalled();
+      if (["delegate", "app"].includes(mismatch))
+        expect(f.options.verifyAuthority).toHaveBeenCalledTimes(1);
+      else expect(f.options.verifyAuthority).not.toHaveBeenCalled();
     }
   );
 
@@ -241,8 +258,8 @@ describe("independent delegated grant checks", () => {
     const [binding, keys] = (f.options.verifyStorageControl as jest.Mock).mock.calls[0];
     expect(binding.data.storageSystemID).toBe(DELEGATE.systemID);
     expect(keys).toHaveLength(1);
-    expect(keys[0].data.keyID).toBe(f.key.data.keyID);
-    expect(f.options.records).toHaveLength(6); // Copies remain available for deletion.
+    expect(keys).toEqual([f.key]);
+    expect(f.options.records).toHaveLength(4); // Copies remain available for deletion.
   });
 
   test.each(["missing", "substituted", "foreignSource", "foreignSystem", "conflict"])(
@@ -250,14 +267,14 @@ describe("independent delegated grant checks", () => {
       const f = fixture(true);
       if (change === "missing") f.options.records.pop();
       if (change === "substituted") {
-        (f.records[2].record as AuthorizationStorageKeyCredential).data.keyID = "44".repeat(20);
+        (f.records[1].record as AuthorizationStorageBindingCredential).data.storageID = address(44);
       }
-      if (change === "foreignSource") f.records[2].source.identityID = address(31);
-      if (change === "foreignSystem") f.records[2].source.systemID = address(31);
+      if (change === "foreignSource") f.records[1].source.identityID = address(31);
+      if (change === "foreignSystem") f.records[1].source.systemID = address(31);
       if (change === "conflict") {
         const conflict = fixture(true);
-        (conflict.records[2].record as AuthorizationStorageKeyCredential).data.keyID = "44".repeat(20);
-        f.options.records.push(conflict.records[2]);
+        (conflict.records[1].record as AuthorizationStorageBindingCredential).data.storageID = address(44);
+        f.options.records.push(conflict.records[1]);
       }
 
       expect(await verifyDelegatedAppAuthorization(f.options)).toBeUndefined();
@@ -266,15 +283,13 @@ describe("independent delegated grant checks", () => {
     }
   );
 
-  test.each(["system", "user", "revocation", "recovery"])(
+  test.each(["system", "user"])(
     "rejects unsuitable storage %s even with a matching manifest", async change => {
       const f = fixture(true);
       if (change === "system") f.binding.data.storageSystemID = USER.systemID;
       if (change === "user") f.binding.data.storageID = USER.identityID;
-      if (change === "revocation") f.binding.data.storageID = f.binding.data.revocationID;
-      if (change === "recovery") f.binding.data.storageID = f.binding.data.recoveryID;
-      f.grant.data.storageManifestHash = deriveAppAuthorizationStorageManifest([f.binding, f.key]);
-      const changed: AppAuthorizationRecord[] = [f.grant, f.binding, f.key];
+      f.grant.data.storageManifestHash = deriveAppAuthorizationStorageManifest([f.binding]);
+      const changed: AppAuthorizationRecord[] = [f.grant, f.binding];
       f.options.records = decodeAppAuthorizationRecords(changed.map((record, i) => ({
         ...f.entries[i], credential: record.toCredential(),
       })));
@@ -283,6 +298,93 @@ describe("independent delegated grant checks", () => {
       expect(f.options.verifyAuthority).not.toHaveBeenCalled();
     }
   );
+
+  test.each([
+    { systemID: DEFAULT_VERUS_CHAINID, omitGrantSystem: true },
+    { systemID: TESTNET_VERUS_CHAINID, omitGrantSystem: true },
+    { systemID: DELEGATE.systemID, omitGrantSystem: false },
+  ])(
+    "resolves omitted systems and equivalent copies on $systemID without rewriting records",
+    async ({ systemID, omitGrantSystem }) => {
+      const f = fixture(true);
+      f.options.rootSystemID =
+        systemID === DEFAULT_VERUS_CHAINID
+          ? DEFAULT_VERUS_CHAINID
+          : TESTNET_VERUS_CHAINID;
+      f.options.delegate.systemID = systemID;
+      f.identities.delegate.systemID = systemID;
+      f.identities.delegator.systemID = systemID;
+      f.grant.data.signingSystemID = omitGrantSystem ? undefined : systemID;
+      f.binding.data.storageSystemID = undefined;
+      f.grant.data.storageManifestHash = deriveAppAuthorizationStorageManifest(
+        [f.binding],
+        systemID
+      );
+      const explicitGrant = new AuthorizationCredential({
+        ...f.grant.data,
+        signingSystemID: systemID,
+      });
+      const explicitBinding = new AuthorizationStorageBindingCredential({
+        ...f.binding.data,
+        storageSystemID: systemID,
+      });
+      f.options.records = decodeAppAuthorizationRecords(
+        [f.grant, f.binding, explicitGrant, explicitBinding].map(
+          (record, index) => ({
+            ...f.entries[index % f.entries.length],
+            credential: record.toCredential(),
+          })
+        )
+      );
+
+      const approved = await verifyDelegatedAppAuthorization(f.options);
+      expect(approved).toBeDefined();
+      expect(approved!.record.data.signingSystemID).toBe(
+        omitGrantSystem ? undefined : systemID
+      );
+      expect(f.options.verifyStorageControl).toHaveBeenCalledTimes(1);
+      expect(
+        (f.options.verifyStorageControl as jest.Mock).mock.calls[0][0].data
+          .storageSystemID
+      ).toBe(systemID);
+      expect(
+        (f.options.records[1].record as AuthorizationStorageBindingCredential)
+          .data.storageSystemID
+      ).toBeUndefined();
+    }
+  );
+
+  test.each([undefined, TESTNET_VERUS_CHAINID])(
+    "does not default an omitted grant system to a nonroot delegate chain (root=%s)",
+    async (rootSystemID) => {
+      const f = fixture();
+      f.options.rootSystemID = rootSystemID;
+      (f.records[0].record as AuthorizationCredential).data.signingSystemID =
+        undefined;
+      expect(await verifyDelegatedAppAuthorization(f.options)).toBeUndefined();
+      expect(f.options.verifyAuthority).not.toHaveBeenCalled();
+    }
+  );
+
+  test("does not verify a defaulted storage commitment on a different network", async () => {
+    const f = fixture(true);
+    f.options.rootSystemID = DEFAULT_VERUS_CHAINID;
+    f.options.delegate.systemID = DEFAULT_VERUS_CHAINID;
+    f.grant.data.signingSystemID = undefined;
+    f.binding.data.storageSystemID = undefined;
+    f.grant.data.storageManifestHash = deriveAppAuthorizationStorageManifest(
+      [f.binding],
+      TESTNET_VERUS_CHAINID
+    );
+    f.options.records = decodeAppAuthorizationRecords(
+      [f.grant, f.binding].map((record, index) => ({
+        ...f.entries[index],
+        credential: record.toCredential(),
+      }))
+    );
+    expect(await verifyDelegatedAppAuthorization(f.options)).toBeUndefined();
+    expect(f.options.verifyAuthority).not.toHaveBeenCalled();
+  });
 
   test("rejects invalid current storage independently of the committed arrangement", async () => {
     const f = fixture(true);
@@ -294,11 +396,11 @@ describe("independent delegated grant checks", () => {
     const first = fixture(true);
     const second = fixture(true, "cd".repeat(32));
     first.options.records.push(...second.records);
-    first.options.verifyAuthority = async grant => grant.data.grantID === GRANT_ID;
+    first.options.verifyAuthority = async grant => grant.data.grantID === GRANT_ID ? first.identities : undefined;
     first.options.verifyStorageControl = async binding => binding.data.grantID !== GRANT_ID;
     expect(await verifyDelegatedAppAuthorization(first.options)).toBeUndefined();
 
-    first.options.verifyAuthority = async grant => grant.data.grantID !== GRANT_ID;
+    first.options.verifyAuthority = async grant => grant.data.grantID !== GRANT_ID ? second.identities : undefined;
     expect((await verifyDelegatedAppAuthorization(first.options))!.record.data.grantID)
       .toBe(second.grant.data.grantID);
   });
@@ -306,7 +408,7 @@ describe("independent delegated grant checks", () => {
   test("conflicting stored copies cannot change a grant baseline", async () => {
     const f = fixture();
     const conflict = fixture();
-    (conflict.records[0].record as AuthorizationCredential).data.originalRevision.vout++;
+    (conflict.records[0].record as AuthorizationCredential).data.delegateRevision.vout++;
     f.options.records.push(...conflict.records);
     expect(await verifyDelegatedAppAuthorization(f.options)).toBeUndefined();
     expect(f.options.verifyAuthority).not.toHaveBeenCalled();
@@ -314,25 +416,25 @@ describe("independent delegated grant checks", () => {
 
   test("caller and callback mutations across awaits do not replace reviewed records", async () => {
     const f = fixture(true);
-    const expectedTxid = f.grant.data.originalRevision.txid;
+    const expectedTxid = f.grant.data.delegateRevision.txid;
     f.options.verifyUserControl = async user => {
       user.identityID = address(40);
-      (f.options.records[0].record as AuthorizationCredential).data.originalRevision.txid = "55".repeat(32);
+      (f.options.records[0].record as AuthorizationCredential).data.delegateRevision.txid = "55".repeat(32);
       await Promise.resolve();
       return true;
     };
     f.options.verifyAuthority = async grant => {
-      expect(grant.data.originalRevision.txid).toBe(expectedTxid);
-      grant.data.originalRevision.txid = "66".repeat(32);
-      return true;
+      expect(grant.data.delegateRevision.txid).toBe(expectedTxid);
+      grant.data.delegateRevision.txid = "66".repeat(32);
+      return f.identities;
     };
     f.options.verifyStorageControl = async (binding, keys) => {
       binding.data.storageID = USER.identityID;
-      keys[0].data.keyID = "77".repeat(20);
+      keys[0] = "77".repeat(20);
       return true;
     };
     const result = await verifyDelegatedAppAuthorization(f.options);
-    expect(result!.record.data.originalRevision.txid).toBe(expectedTxid);
+    expect(result!.record.data.delegateRevision.txid).toBe(expectedTxid);
     expect(result!.source.identityID).toBe(USER.identityID);
   });
 });
@@ -357,48 +459,128 @@ describe("current public storage policy", () => {
         parent: DELEGATE.systemID,
         identityaddress: f.binding.data.storageID,
         minimumsignatures: 1,
-        primaryaddresses: [f.binding.data.userKeyID, f.key.data.keyID].map(
-          keyID => toBase58Check(Buffer.from(keyID, "hex"), R_ADDR_VERSION)
+        primaryaddresses: [USER_KEY_ID, f.key].map((keyID) =>
+          toBase58Check(Buffer.from(keyID, "hex"), R_ADDR_VERSION)
         ),
-        revocationauthority: f.binding.data.revocationID,
-        recoveryauthority: f.binding.data.recoveryID,
+        revocationauthority: USER.identityID,
+        recoveryauthority: USER.identityID,
       },
     } as IdentityRevision;
 
-    return { ...f, current, verify: () => verifyAppAuthorizationStorageState(f.binding, [f.key], current) };
+    return {
+      ...f,
+      current,
+      verify: () =>
+        verifyAppAuthorizationStorageState(f.binding, [f.key], current),
+    };
   }
 
-  test("accepts the recorded arrangement while preserving other instances' keys", () => {
+  test("accepts the approved delegate keys while preserving other instances' keys", () => {
     const f = storageFixture();
-    f.current.identity.primaryaddresses.push(toBase58Check(Buffer.alloc(20, 88), R_ADDR_VERSION));
+    f.current.identity.primaryaddresses.push(
+      toBase58Check(Buffer.alloc(20, 88), R_ADDR_VERSION)
+    );
     expect(f.verify()).toBe(true);
   });
 
-  test.each(["revoked", "threshold", "userKey", "appKey", "revocation", "recovery", "system", "identity"])(
-    "rejects a changed current %s", change => {
+  test.each([
+    "revoked",
+    "unconfirmed",
+    "threshold",
+    "appKey",
+    "system",
+    "identity",
+  ])("rejects a changed current %s", (change) => {
+    const f = storageFixture();
+    if (change === "revoked") {
+      f.current.status = "revoked";
+      f.current.identity.flags = IDENTITY_FLAG_REVOKED.toNumber();
+    }
+    if (change === "unconfirmed") f.current.blockheight = 0;
+    if (change === "threshold") f.current.identity.minimumsignatures = 2;
+    if (change === "appKey") f.current.identity.primaryaddresses.pop();
+    if (change === "system") f.current.systemID = USER.systemID;
+    if (change === "identity")
+      f.current.identity.identityaddress = USER.identityID;
+    expect(f.verify()).toBe(false);
+  });
+
+  test.each(["user key", "revocation", "recovery", "self authorities"])(
+    "leaves current %s control to the required wallet check",
+    (change) => {
       const f = storageFixture();
-      if (change === "revoked") {
-        f.current.status = "revoked";
-        f.current.identity.flags = IDENTITY_FLAG_REVOKED.toNumber();
+      if (change === "user key") {
+        f.current.identity.primaryaddresses[0] = toBase58Check(
+          Buffer.alloc(20, 50),
+          R_ADDR_VERSION
+        );
       }
-      if (change === "threshold") f.current.identity.minimumsignatures = 2;
-      if (change === "userKey") f.current.identity.primaryaddresses.shift();
-      if (change === "appKey") f.current.identity.primaryaddresses.pop();
-      if (change === "revocation") f.current.identity.revocationauthority = address(50);
-      if (change === "recovery") f.current.identity.recoveryauthority = address(50);
-      if (change === "system") f.current.systemID = USER.systemID;
-      if (change === "identity") f.current.identity.identityaddress = USER.identityID;
-      expect(f.verify()).toBe(false);
+      if (change === "revocation")
+        f.current.identity.revocationauthority = address(50);
+      if (change === "recovery")
+        f.current.identity.recoveryauthority = address(50);
+      if (change === "self authorities") {
+        f.current.identity.revocationauthority = f.binding.data.storageID;
+        f.current.identity.recoveryauthority = f.binding.data.storageID;
+      }
+      expect(f.verify()).toBe(true);
     }
   );
 
-  test("requires complete distinct app-key records from this relationship", () => {
+  test("requires every approved delegate key to remain present", () => {
     const f = storageFixture();
-    expect(verifyAppAuthorizationStorageState(f.binding, [], f.current)).toBe(false);
-    f.key.data.relationshipIndex++;
+    const additionalKey = "aa".repeat(20);
+    expect(
+      verifyAppAuthorizationStorageState(
+        f.binding,
+        [f.key, additionalKey],
+        f.current
+      )
+    ).toBe(false);
+    f.current.identity.primaryaddresses.push(
+      toBase58Check(Buffer.from(additionalKey, "hex"), R_ADDR_VERSION)
+    );
+    expect(
+      verifyAppAuthorizationStorageState(
+        f.binding,
+        [f.key, additionalKey],
+        f.current
+      )
+    ).toBe(true);
+  });
+
+  test("uses an explicit default system without guessing from the current storage revision", () => {
+    const f = storageFixture();
+    f.binding.data.storageSystemID = undefined;
     expect(f.verify()).toBe(false);
-    f.key.data.relationshipIndex--;
-    f.key.data.keyID = f.binding.data.userKeyID;
-    expect(f.verify()).toBe(false);
+    expect(
+      verifyAppAuthorizationStorageState(
+        f.binding,
+        [f.key],
+        f.current,
+        DELEGATE.systemID
+      )
+    ).toBe(true);
+    expect(
+      verifyAppAuthorizationStorageState(
+        f.binding,
+        [f.key],
+        f.current,
+        TESTNET_VERUS_CHAINID
+      )
+    ).toBe(false);
+  });
+
+  test("requires nonempty, distinct, valid approved delegate keys", () => {
+    const f = storageFixture();
+    expect(verifyAppAuthorizationStorageState(f.binding, [], f.current)).toBe(
+      false
+    );
+    expect(
+      verifyAppAuthorizationStorageState(f.binding, [f.key, f.key], f.current)
+    ).toBe(false);
+    expect(
+      verifyAppAuthorizationStorageState(f.binding, ["invalid"], f.current)
+    ).toBe(false);
   });
 });

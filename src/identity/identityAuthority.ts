@@ -3,7 +3,7 @@ import { crypto, ECPair, networks } from "@bitgo/utxo-lib";
 import {
   ApiRequest,
   AppAuthorizationIdentity,
-  AuthorizationCredentialData,
+  AuthorizationIdentityRevision,
   GetIdentityResponse,
   IDENTITY_FLAG_REVOKED,
   Identity,
@@ -21,14 +21,17 @@ import { validAddress } from "./fundingPrimitives";
 export const MAX_IDENTITY_PRIMARY_AUTHORITIES = 25;
 export const MAX_IDENTITY_SIGNATURE_THRESHOLD = 13;
 const GET_IDENTITY_HISTORY = "getidentityhistory";
+const VERBOSE_TRANSACTION = 1;
 
 export type IdentityBinding = AppAuthorizationIdentity;
-export type IdentityRevisionReference =
-  AuthorizationCredentialData["originalRevision"];
+export type IdentityRevisionReference = AuthorizationIdentityRevision;
 
 /** The system comes from the configured RPC connection, not request display data. */
 export interface IdentitySource {
-  rpc: Pick<VerusdRpcInterface, "chain" | "getIdentity" | "request">;
+  rpc: Pick<
+    VerusdRpcInterface,
+    "chain" | "getIdentity" | "getRawTransaction" | "request"
+  >;
   systemID: string;
 }
 
@@ -236,23 +239,53 @@ class IdentityHistoryRequest extends ApiRequest {
   }
 }
 
-/** Resolve the approved outpoint exactly, including multiple updates in one block. */
+/**
+ * Resolve a confirmed outpoint exactly, including multiple updates in one block.
+ * Its current confirmation height is RPC evidence, never persisted grant policy.
+ * Pass the authorization read scope so this evidence joins the final check.
+ */
 export async function loadIdentityRevisionAtOutpoint(
   source: IdentitySource,
   binding: IdentityBinding,
   original: IdentityRevisionReference
 ): Promise<IdentityRevision> {
-  assertUint32(original.lookupHeight);
   assertUint32(original.vout);
   const txid = normalizeFixedLengthHex(original.txid, HASH256_BYTE_LENGTH);
-  const atHeight = await loadIdentityRevision(
-    source,
-    binding,
-    original.lookupHeight
+  const transaction = await source.rpc.getRawTransaction(
+    txid,
+    VERBOSE_TRANSACTION
   );
+  const confirmed = transaction.result;
 
-  if (atHeight.txid === txid && atHeight.vout === original.vout)
+  if (
+    transaction.error ||
+    !confirmed ||
+    typeof confirmed === "string" ||
+    confirmed.txid?.toLowerCase() !== txid ||
+    !Number.isSafeInteger(confirmed.height) ||
+    confirmed.height! <= 0 ||
+    !Number.isSafeInteger(confirmed.confirmations) ||
+    confirmed.confirmations! <= 0 ||
+    typeof confirmed.blockhash !== "string"
+  ) {
+    throw new Error(
+      "The approved identity transaction is not confirmed on the active chain."
+    );
+  }
+
+  const height = assertUint32(confirmed.height!);
+  normalizeFixedLengthHex(confirmed.blockhash, HASH256_BYTE_LENGTH);
+  const atHeight = await loadIdentityRevision(source, binding, height);
+
+  if (atHeight.txid === txid && atHeight.vout === original.vout) {
+    if (atHeight.blockheight !== height) {
+      throw new Error(
+        "Identity history disagrees with the transaction confirmation height."
+      );
+    }
+
     return atHeight;
+  }
 
   const response = await source.rpc.request<{
     history: Array<{
@@ -260,13 +293,7 @@ export async function loadIdentityRevisionAtOutpoint(
       height: number;
       output: { txid: string; voutnum: number };
     }>;
-  }>(
-    new IdentityHistoryRequest(
-      source.rpc.chain,
-      binding.identityID,
-      original.lookupHeight
-    )
-  );
+  }>(new IdentityHistoryRequest(source.rpc.chain, binding.identityID, height));
 
   if (response.error || !Array.isArray(response.result?.history)) {
     throw new Error(
@@ -280,7 +307,7 @@ export async function loadIdentityRevisionAtOutpoint(
       entry.output.voutnum === original.vout
   );
 
-  if (matches.length !== 1 || matches[0].height !== original.lookupHeight) {
+  if (matches.length !== 1 || matches[0].height !== height) {
     throw new Error("The exact original identity revision was not found.");
   }
 
