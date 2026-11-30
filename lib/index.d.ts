@@ -1,7 +1,7 @@
 import VerusIdInterface from "./VerusIdInterface";
 import * as primitives from "verus-typescript-primitives";
 export type { AddressUtxo, AddressUtxos, CurrencyTransferOutput, IdentityUpdateCurrencyTransferOptions, IdentityUpdateBatchEntry, IdentityUpdatesTransactionOptions, IdentityUpdatesTransactionResult, IdentityUpdateTransactionResult } from "./VerusIdInterface";
-export type { VerifyDelegatedGenericRequestOptions } from "./VerusIdInterface";
+export type { AuthorizationSystemResolver, VerifyDelegatedGenericRequestOptions } from "./VerusIdInterface";
 export * from "./authorization/handshake";
 export * from "./authorization/authority";
 export * from "./authorization/grants";

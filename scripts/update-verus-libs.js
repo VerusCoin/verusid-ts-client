@@ -7,8 +7,8 @@ const manifestPath = path.join(projectRoot, "package.json");
 const dependencies = [
   {
     name: "verus-typescript-primitives",
-    repository: "https://github.com/michaeltout/verus-typescript-primitives.git",
-    ref: "refs/heads/app-authorization-request"
+    repository: "https://github.com/VerusCoin/verus-typescript-primitives.git",
+    ref: "refs/heads/master"
   },
   {
     name: "verusd-rpc-ts-client",

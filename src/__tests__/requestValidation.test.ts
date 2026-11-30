@@ -283,6 +283,31 @@ describe("shared signed-envelope validation", () => {
     expect(() => validateSignedGenericEnvelope(request)).not.toThrow();
   });
 
+  test("encodes a delegator system only when scoped to an identity on another system", () => {
+    const request = signedAuthentication();
+    request.appOrDelegatorID = CompactIAddressObject.fromAddress(address(4));
+    request.delegatorSystemID = RECIPIENT.systemID;
+    request.setFlags();
+    expect(request.hasDelegatorSystemID()).toBe(false);
+    expect(() => validateSignedGenericEnvelope(request)).not.toThrow();
+
+    request.delegatorSystemID = address(5);
+    expect(() => validateSignedGenericEnvelope(request)).toThrow(
+      /delegator system/i
+    );
+    request.setFlags();
+    expect(request.hasDelegatorSystemID()).toBe(true);
+    expect(() => validateSignedGenericEnvelope(request)).not.toThrow();
+
+    request.appOrDelegatorID = undefined;
+    request.flags = request.flags.xor(
+      GenericRequest.FLAG_HAS_APP_OR_DELEGATOR_ID
+    );
+    expect(() => validateSignedGenericEnvelope(request)).toThrow(
+      /requires an app identity/
+    );
+  });
+
   test("signing templates must opt out of signature-byte presence explicitly", () => {
     const request = signedAuthentication();
     request.signature!.signatureAsVch = Buffer.alloc(0);

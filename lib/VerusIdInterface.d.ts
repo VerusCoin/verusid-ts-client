@@ -12,7 +12,10 @@ import { IdentityUpdateDataDecryptor } from "./identity/updateDataVerification";
 import { LocalIdentityUploadCrypto } from "./identity/localUpdateData";
 import { AppAuthorizationResponseUser } from "./authorization/handshake";
 import { DelegatedAppAuthorizationOptions } from "./authorization/grants";
-export interface VerifyDelegatedGenericRequestOptions extends Omit<DelegatedAppAuthorizationOptions, "delegate" | "appID" | "verifyAuthority" | "verifyDelegatorProfile"> {
+/** Select a trusted client when the signed request places the delegator on another system. */
+export type AuthorizationSystemResolver = (systemID: string) => VerusIdInterface | Promise<VerusIdInterface>;
+export interface VerifyDelegatedGenericRequestOptions extends Omit<DelegatedAppAuthorizationOptions, "delegate" | "appID" | "delegatorSystemID" | "verifyAuthority" | "verifyDelegatorProfile"> {
+    resolveSystem?: AuthorizationSystemResolver;
     /** Required for request types without a signed authentication expiry. */
     verifyFreshness?: (request: GenericRequest) => Promise<boolean>;
     /** Trusted signing-block time, if already fetched from this RPC endpoint. */
@@ -284,7 +287,7 @@ declare class VerusIdInterface {
      * Verify request admission; authorization bootstrap also checks current app
      * policy and throws UnsupportedDelegatorProfileError for a reserved profile.
      */
-    verifyGenericRequest: (envelope: GenericRequest, getIdentityResult?: GetIdentityResponse["result"], chainIAddr?: string, sigBlockTime?: number, acceptUnsigned?: boolean) => Promise<boolean>;
+    verifyGenericRequest: (envelope: GenericRequest, getIdentityResult?: GetIdentityResponse["result"], chainIAddr?: string, sigBlockTime?: number, acceptUnsigned?: boolean, resolveSystem?: AuthorizationSystemResolver) => Promise<boolean>;
     /**
      * Shared admission for any delegated handler. Supply a complete effective
      * credential view and current wallet-control checks, then retain the handler's

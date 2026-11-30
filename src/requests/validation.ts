@@ -39,7 +39,8 @@ const SUPPORTED_ENVELOPE_FLAGS = GenericEnvelope.FLAG_SIGNED.or(
   .or(GenericEnvelope.FLAG_MULTI_DETAILS)
   .or(GenericEnvelope.FLAG_IS_TESTNET)
   .or(GenericEnvelope.FLAG_HAS_SALT)
-  .or(GenericEnvelope.FLAG_HAS_APP_OR_DELEGATOR_ID);
+  .or(GenericEnvelope.FLAG_HAS_APP_OR_DELEGATOR_ID)
+  .or(GenericEnvelope.FLAG_HAS_DELEGATOR_SYSTEM_ID);
 const SUPPORTED_REQUEST_FLAGS = SUPPORTED_ENVELOPE_FLAGS.or(
   GenericRequest.FLAG_HAS_RESPONSE_URIS
 )
@@ -278,6 +279,24 @@ export function validateSignedGenericEnvelope(
   CompactIAddressObject.validateCompactIdentityAddress(
     envelope.signature.systemID
   );
+
+  // An explicit selector matching the delegate is omitted from the wire.
+  // A decoded response can resolve its inherited system once the request is known.
+  const delegateSystemID =
+    envelope instanceof GenericResponse
+      ? envelope.requestDelegateSystemID
+      : envelope.signature.systemID.address;
+  const selector = envelope.delegatorSystemID;
+  if (selector !== undefined) {
+    if (!envelope.hasAppOrDelegatorID())
+      throw new Error("A delegator system requires an app identity.");
+    envelope.getDelegatorSystemID(delegateSystemID);
+  }
+  if (
+    envelope.hasDelegatorSystemID() !==
+    (selector !== undefined && selector !== delegateSystemID)
+  )
+    throw new Error("Inconsistent delegator system presence flag.");
 
   for (const detail of envelope.details) {
     if (

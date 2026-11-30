@@ -33,7 +33,6 @@ import {
   SpendableKeyDetails,
   VerifiableSignatureData,
   decodeDestination,
-  deriveAppAuthorizationGrantID,
   hashData,
   rejectUnknownFields,
 } from "verus-typescript-primitives";
@@ -75,6 +74,8 @@ export interface CreateAppAuthorizationRequestParams
     "responseURIs" | "encryptResponseToAddress" | "preferredHandler"
   > {
   appID: string;
+  /** Defaults to the delegate's signing system. */
+  delegatorSystemID?: string;
   delegate: AppAuthorizationIdentity;
   requestID: string;
   recipientConstraints?: AuthenticationRequestDetailsInterface["recipientConstraints"];
@@ -85,6 +86,7 @@ export interface CreateAppAuthorizationRequestParams
   offeredIdentities?: Array<{
     role: AppAuthorizationOfferRole;
     identity: string | CompactIAddressObject;
+    systemID?: string | CompactIAddressObject;
   }>;
 
   /**
@@ -100,9 +102,9 @@ export interface CreateAppAuthorizationRequestParams
 export type AppAuthorizationResponseUser = AuthenticationRecipient;
 
 export interface CreateAppAuthorizationResponseParams
-  extends Omit<
+  extends Pick<
     AppAuthorizationResponseDetailsInterface,
-    "version" | "flags" | "requestSigningSystemID" | "delegateID" | "grantID"
+    "outcome" | "storageIDs"
   > {
   user: AppAuthorizationResponseUser;
   createdAt?: BN;
@@ -114,26 +116,32 @@ export interface CreateAppAuthorizationResponseParams
   appEncryptionResponse?: DataResponseOrdinalVDXFObject;
 }
 
-/** Normalize only the address representation; role validation and deduplication belong to the codec. */
+/** Normalize addresses and let the codec apply the delegate-system default to storage offers. */
 export function normalizeAppAuthorizationOffers(
-  offers: CreateAppAuthorizationRequestParams["offeredIdentities"]
+  offers: CreateAppAuthorizationRequestParams["offeredIdentities"],
+  delegateSystemID?: string
 ): AppAuthorizationOffer[] | undefined {
   if (offers === undefined) return undefined;
 
   const normalized = offers.map((offer) => {
-    // In particular, do not silently discard per-offer system selectors.
-    rejectUnknownFields(offer, ["role", "identity"]);
+    rejectUnknownFields(offer, ["role", "identity", "systemID"]);
     const identity =
       typeof offer.identity === "string"
         ? CompactIAddressObject.fromAddress(offer.identity)
         : offer.identity;
 
-    return { role: offer.role, identity };
+    const systemID =
+      typeof offer.systemID === "string"
+        ? CompactIAddressObject.fromAddress(offer.systemID)
+        : offer.systemID;
+
+    return { role: offer.role, identity, systemID };
   });
 
-  new AppAuthorizationRequestDetails({ offeredIdentities: normalized });
-
-  return normalized;
+  return new AppAuthorizationRequestDetails(
+    { offeredIdentities: normalized },
+    delegateSystemID
+  ).offeredIdentities;
 }
 
 /** Detect the wire ordinal as well as its class so malformed payloads cannot bypass admission. */
@@ -405,7 +413,7 @@ function validateRequest(
     "gift",
     "offeredIdentities",
   ]);
-  authorization.validate();
+  authorization.validate(request.signature!.systemID.address);
 
   const appEncryption = validateBundledEncryption(request);
 
@@ -443,6 +451,7 @@ export function createAppAuthorizationRequest(
 ): GenericRequest {
   rejectUnknownFields(params, [
     "appID",
+    "delegatorSystemID",
     "delegate",
     "requestID",
     "recipientConstraints",
@@ -481,7 +490,8 @@ export function createAppAuthorizationRequest(
   const authorization = new AppAuthorizationRequestDetails({
     gift: params.gift,
     offeredIdentities: normalizeAppAuthorizationOffers(
-      params.offeredIdentities
+      params.offeredIdentities,
+      params.delegate.systemID
     ),
   });
 
@@ -523,6 +533,7 @@ export function createAppAuthorizationRequest(
       isTestnet: params.isTestnet,
     }),
     appOrDelegatorID: CompactIAddressObject.fromAddress(params.appID),
+    delegatorSystemID: params.delegatorSystemID,
     requestID,
     createdAt,
     salt: params.salt ?? randomBytes(APP_AUTHORIZATION_SALT_BYTES),
@@ -581,7 +592,8 @@ function validateResponse(
     validateAppAuthorizationRequest(request, { checkExpiry: false });
 
   // The user holding the grant must be on the same system as the delegate.
-  if (user.systemID !== request.signature!.systemID.address) {
+  const delegateSystemID = request.signature!.systemID.address;
+  if (user.systemID !== delegateSystemID) {
     throw new Error(
       "Authorization requires the user on the request-signing system."
     );
@@ -607,20 +619,12 @@ function validateResponse(
     throw new Error("Invalid authorization response details.");
   }
 
-  rejectUnknownFields(details, [
-    "version",
-    "flags",
-    "outcome",
-    "requestSigningSystemID",
-    "delegateID",
-    "grantID",
-    "storageBindings",
-    "grantTransaction",
-  ]);
+  rejectUnknownFields(details, ["version", "flags", "outcome", "storageIDs"]);
   details.validate(
     !authorization.flags
       .and(AppAuthorizationRequestDetails.FLAG_REQUIRES_SHARED_STORAGE)
-      .isZero()
+      .isZero(),
+    delegateSystemID
   );
 
   // Only success returns channel material, immediately after the authorization
@@ -636,20 +640,17 @@ function validateResponse(
   if (channelRequired)
     validateBundledEncryptionResponse(response.details[1], appEncryption);
 
-  const requestHash = request.getRawDataSha256();
-
-  // The request hash covers its data. Explicit identity and system comparisons
-  // also bind the response to the request signer and the selected user.
+  // Each reply acknowledges the exact signed request and identifies its selected user.
   if (
     !response.hasRequestHash() ||
     !response.requestHashType?.eqn(EHashTypes.HASH_SHA256) ||
-    !response.requestHash?.equals(requestHash) ||
+    !response.requestHash?.equals(request.getRawDataSha256(true)) ||
     response.appOrDelegatorID!.address !== request.appOrDelegatorID!.address ||
+    response.getDelegatorSystemID(delegateSystemID) !==
+      request.getDelegatorSystemID() ||
     response.signature!.identityID.address !== user.identityID ||
     response.signature!.systemID.address !== user.systemID ||
-    response.isTestnet() !== request.isTestnet() ||
-    details.delegateID !== request.signature!.identityID.address ||
-    details.requestSigningSystemID !== request.signature!.systemID.address
+    response.isTestnet() !== request.isTestnet()
   ) {
     throw new Error(
       "Authorization response does not match the outstanding request and selected user."
@@ -661,21 +662,6 @@ function validateResponse(
     response.requestID?.address !== request.requestID!.address
   ) {
     throw new Error("Authorization response request ID does not match.");
-  }
-
-  if (details.outcome === AppAuthorizationOutcome.SUCCESS) {
-    const expectedGrantID = deriveAppAuthorizationGrantID(
-      user,
-      {
-        systemID: details.requestSigningSystemID,
-        identityID: details.delegateID,
-      },
-      request.appOrDelegatorID!.address,
-      requestHash.toString("hex")
-    );
-
-    if (details.grantID !== expectedGrantID)
-      throw new Error("Authorization response grant ID does not match.");
   }
 
   validateSize(
@@ -712,8 +698,7 @@ export function createAppAuthorizationResponse(
     "user",
     "createdAt",
     "outcome",
-    "storageBindings",
-    "grantTransaction",
+    "storageIDs",
     "appEncryptionResponse",
   ]);
 
@@ -725,11 +710,7 @@ export function createAppAuthorizationResponse(
   }
 
   // validateResponse below admits both the original request and this template.
-  const requestHash = request.getRawDataSha256();
-  const delegate = {
-    systemID: request.signature!.systemID.address,
-    identityID: request.signature!.identityID.address,
-  };
+  const requestDelegateSystemID = request.signature!.systemID.address;
   const response = new GenericResponse({
     flags: request.isTestnet()
       ? GenericResponse.FLAG_IS_TESTNET
@@ -741,27 +722,17 @@ export function createAppAuthorizationResponse(
       isTestnet: request.isTestnet(),
     }),
     appOrDelegatorID: request.appOrDelegatorID,
+    delegatorSystemID: request.delegatorSystemID,
+    requestDelegateSystemID,
     requestID: request.requestID,
-    requestHash,
+    requestHash: request.getRawDataSha256(true),
     createdAt: params.createdAt ?? new BN(getUnixTime()),
     details: [
       new AppAuthorizationResponseOrdinalVDXFObject({
-        data: new AppAuthorizationResponseDetails({
-          outcome: params.outcome,
-          requestSigningSystemID: delegate.systemID,
-          delegateID: delegate.identityID,
-          grantID:
-            params.outcome === AppAuthorizationOutcome.SUCCESS
-              ? deriveAppAuthorizationGrantID(
-                  params.user,
-                  delegate,
-                  request.appOrDelegatorID!.address,
-                  requestHash.toString("hex")
-                )
-              : undefined,
-          storageBindings: params.storageBindings,
-          grantTransaction: params.grantTransaction,
-        }),
+        data: new AppAuthorizationResponseDetails(
+          { outcome: params.outcome, storageIDs: params.storageIDs },
+          requestDelegateSystemID
+        ),
       }),
       ...(params.appEncryptionResponse ? [params.appEncryptionResponse] : []),
     ],

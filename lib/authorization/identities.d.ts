@@ -14,5 +14,5 @@ export interface ResolvedAppAuthorizationIdentities {
     delegate: IdentityRevision;
     delegator: IdentityRevision;
 }
-/** Recover both grant identities from their exact, confirmed defining outputs. */
-export declare function resolveAppAuthorizationIdentities(source: AppAuthorizationIdentitySource, credential: AuthorizationCredential): Promise<ResolvedAppAuthorizationIdentities>;
+/** Recover each grant identity from its confirmed defining output on its own system. */
+export declare function resolveAppAuthorizationIdentities(source: AppAuthorizationIdentitySource, credential: AuthorizationCredential, delegatorSource?: AppAuthorizationIdentitySource): Promise<ResolvedAppAuthorizationIdentities>;

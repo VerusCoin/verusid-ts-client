@@ -165,11 +165,13 @@ async function request(
   signed: ReturnType<typeof identity>,
   bootstrap = true,
   recipientConstraints?: RecipientConstraint[],
-  signingSystemID = SYSTEM
+  delegateSystemID = SYSTEM,
+  delegatorSystemID?: string
 ) {
   const envelope = createAppAuthorizationRequest({
     appID: APP,
-    delegate: { systemID: signingSystemID, identityID: DELEGATE },
+    delegate: { systemID: delegateSystemID, identityID: DELEGATE },
+    delegatorSystemID,
     requestID: identityAddress(6),
     createdAt: new BN(NOW),
     expiryTime: new BN(NOW + 3600),
@@ -193,13 +195,15 @@ async function request(
 }
 
 function approval(
-  original: ReturnType<typeof identity>
+  original: ReturnType<typeof identity>,
+  delegatorSystemID?: string
 ): VerifyDelegatedGenericRequestOptions {
   const grant = new AuthorizationCredential({
     version: AuthorizationCredential.VERSION_CURRENT,
     flags: AuthorizationCredential.FLAGS_NONE,
     grantID: "ab".repeat(32),
-    signingSystemID: SYSTEM,
+    delegateSystemID: SYSTEM,
+    delegatorSystemID,
     delegateRevision: {
       txid: original.txid,
       vout: original.vout,
@@ -231,6 +235,30 @@ beforeEach(() => jest.spyOn(Date, "now").mockReturnValue(NOW * 1000));
 afterEach(() => jest.restoreAllMocks());
 
 describe("authorization admission through VerusIdInterface", () => {
+  test.each([true, false])("routes the signed delegator system to its own RPC (bootstrap=%s)", async bootstrap => {
+    const delegate = fixture();
+    const systemID = identityAddress(9);
+    const delegator = fixture(systemID);
+    const envelope = await request(delegate.client, delegate.signed, bootstrap, undefined, SYSTEM, systemID);
+    const resolveSystem = jest.fn(async () => delegator.client);
+    const options = approval(delegate.original, systemID);
+    const verify = () => bootstrap
+      ? delegate.client.verifyGenericRequest(envelope, undefined, undefined, undefined, false, resolveSystem)
+      : delegate.client.verifyDelegatedGenericRequest(envelope, { ...options, resolveSystem });
+
+    // A same-named identity on the delegate RPC has no say in the remote app's policy.
+    delegate.effectiveCmm[DELEGATOR_PROFILE_VDXF_KEY.vdxfid] = [];
+    expect(await verify()).toBe(true);
+    expect(resolveSystem).toHaveBeenCalledWith(systemID);
+    expect(delegator.client.interface.getIdentityContent).toHaveBeenCalled();
+    expect(delegate.client.interface.getIdentityContent).not.toHaveBeenCalled();
+
+    delegator.effectiveCmm[DELEGATOR_PROFILE_VDXF_KEY.vdxfid] = [];
+    await expect(verify()).rejects.toBeInstanceOf(UnsupportedDelegatorProfileError);
+    resolveSystem.mockResolvedValue(delegate.client);
+    expect(await verify()).toBe(false);
+  });
+
   test("requires the current delegate authority and resolves A on the request system", async () => {
     const f = fixture();
     const envelope = await request(f.client, f.signed);
@@ -326,13 +354,13 @@ describe("delegated handler admission", () => {
       options.rootSystemID = rootSystemID;
       (
         options.records[0].record as AuthorizationCredential
-      ).data.signingSystemID = undefined;
+      ).data.delegateSystemID = undefined;
       expect(
         await f.client.verifyDelegatedGenericRequest(envelope, options)
       ).toBe(true);
       expect(
         (options.records[0].record as AuthorizationCredential).data
-          .signingSystemID
+          .delegateSystemID
       ).toBeUndefined();
 
       options.rootSystemID =
@@ -780,7 +808,8 @@ describe("signed completion correlation", () => {
     });
   async function encryptedCompletion(
     detailsBytes = (response: GenericResponse) => response.getDetailsBuffer(),
-    encodePlaintext = (wrapper: VDXFDataDescriptor) => wrapper.toBuffer()
+    encodePlaintext = (wrapper: VDXFDataDescriptor) => wrapper.toBuffer(),
+    delegatorSystemID?: string
   ) {
     const delegate = fixture();
     const envelope = await request(delegate.client, delegate.signed, true, [
@@ -788,7 +817,7 @@ describe("signed completion correlation", () => {
         type: RecipientConstraint.REQUIRED_PARENT,
         identity: CompactIAddressObject.fromAddress(SYSTEM),
       }),
-    ]);
+    ], SYSTEM, delegatorSystemID);
     envelope.encryptResponseToAddress =
       SaplingPaymentAddress.fromAddressString(TEST_SAPLING_ADDR);
     envelope.setHasEncryptResponseToAddress();
@@ -948,8 +977,8 @@ describe("signed completion correlation", () => {
     ).toBe(false);
   });
 
-  test("verifies signed encrypted completion after a wire roundtrip without changing retained bytes", async () => {
-    const f = await encryptedCompletion();
+  test.each([undefined, identityAddress(9)])("verifies signed encrypted completion after a wire roundtrip (delegator system %s)", async systemID => {
+    const f = await encryptedCompletion(undefined, undefined, systemID);
     const responseBytes = f.response.toBuffer();
     const requestBytes = f.request.toBuffer();
 
@@ -1045,14 +1074,14 @@ describe("signed completion correlation", () => {
     }
   );
 
-  test.each(["wrongGrant", "wrongType", "trailingBytes"])(
+  test.each(["rejectedWithChannel", "wrongType", "trailingBytes"])(
     "rejects authenticated completion details with %s",
     async (failure) => {
       const f = await encryptedCompletion((response) => {
-        if (failure === "wrongGrant") {
+        if (failure === "rejectedWithChannel") {
           (
             response.details[0] as AppAuthorizationResponseOrdinalVDXFObject
-          ).data.grantID = "ef".repeat(32);
+          ).data.outcome = AppAuthorizationOutcome.REJECTED;
         }
         if (failure === "wrongType") {
           return new DataDescriptorOrdinalVDXFObject({

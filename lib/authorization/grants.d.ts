@@ -34,6 +34,8 @@ export interface DelegatedAppAuthorizationOptions {
     /** These bindings must come from the verified envelope, not request display data. */
     delegate: AppAuthorizationIdentity;
     appID: string;
+    /** The signed delegator system override. Omission selects the delegate's system. */
+    delegatorSystemID?: string;
     /** Assert current effective delegator CMM has no unsupported profile marker. */
     verifyDelegatorProfile: (delegator: AppAuthorizationIdentity) => Promise<void>;
     /** Check current independent user control, dependencies, profile and content freshness. */

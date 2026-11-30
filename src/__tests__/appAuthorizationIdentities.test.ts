@@ -17,7 +17,7 @@ const SYSTEM = toIAddress("VRSCTEST", "VRSCTEST");
 const KEY = ECPair.fromPrivateKeyBuffer(Buffer.alloc(32, 1), networks.verus);
 let sequence = 0;
 
-function fixture() {
+function fixture(systemID = SYSTEM) {
   const index = ++sequence;
   const height = 100 + index;
   const definitions = new Map<string, any>();
@@ -73,7 +73,7 @@ function fixture() {
   const delegate = define(`delegate${index}`);
   const delegator = define(`app${index}`);
   const rpc: any = {
-    chain: SYSTEM,
+    chain: systemID,
     getRawTransaction: jest.fn(async (txid: string) => ({
       result: { hex: bytes.get(txid), ...confirmations.get(txid) },
       error: null,
@@ -87,16 +87,16 @@ function fixture() {
     request: jest.fn(async () => ({ result: { history: [] }, error: null })),
     getTxOut: jest.fn(),
     getInfo: jest.fn(async () => ({
-      result: { chainid: SYSTEM, blocks: 1000, longestchain: 1000 },
+      result: { chainid: systemID, blocks: 1000, longestchain: 1000 },
       error: null,
     })),
   };
-  const source = { systemID: SYSTEM, rpc };
+  const source = { systemID, rpc };
   const grant = new AuthorizationCredential({
     version: AuthorizationCredential.VERSION_CURRENT,
     flags: AuthorizationCredential.FLAGS_NONE,
     grantID: "aa".repeat(32),
-    signingSystemID: SYSTEM,
+    delegateSystemID: systemID,
     delegateRevision: delegate.reference,
     delegatorRevision: delegator.reference,
   });
@@ -135,6 +135,42 @@ test("recovers IDs and approved keys from defining outputs without requiring the
   ]);
   expect(f.source.rpc.getTxOut).not.toHaveBeenCalled();
   expect(f.source.rpc.getRawTransaction).toHaveBeenCalledTimes(4);
+});
+
+test("reads delegate and delegator revisions on their own systems and checks each tip", async () => {
+  const local = fixture();
+  const remote = fixture(toIAddress("remote", "VRSCTEST"));
+  local.grant.data.delegatorSystemID = remote.source.systemID;
+  local.grant.data.delegatorRevision = remote.delegator.reference;
+
+  await expect(resolveAppAuthorizationIdentities(local.source, local.grant)).rejects.toThrow(/delegator's system/);
+  expect(local.source.rpc.getRawTransaction).not.toHaveBeenCalled();
+
+  const result = await resolveAppAuthorizationIdentities(local.source, local.grant, remote.source);
+  expect(result.delegate.systemID).toBe(local.source.systemID);
+  expect(result.delegator.systemID).toBe(remote.source.systemID);
+  expect(result.appID).toBe(remote.delegator.revision.identity.identityaddress);
+  expect(local.source.rpc.getRawTransaction).not.toHaveBeenCalledWith(remote.delegator.reference.txid, 1);
+
+  remote.source.rpc.getInfo.mockResolvedValue({
+    result: { chainid: remote.source.systemID, blocks: remote.delegator.revision.blockheight - 1 }, error: null,
+  });
+  await expect(resolveAppAuthorizationIdentities(local.source, local.grant, remote.source)).rejects.toThrow(/configured system/);
+});
+
+test("rechecks remote delegator confirmation during finalization", async () => {
+  const local = fixture();
+  const remote = fixture(toIAddress("remote", "VRSCTEST"));
+  local.grant.data.delegatorSystemID = remote.source.systemID;
+  local.grant.data.delegatorRevision = remote.delegator.reference;
+
+  const getTransaction = remote.source.rpc.getRawTransaction.getMockImplementation();
+  let calls = 0;
+  remote.source.rpc.getRawTransaction.mockImplementation((txid: string) => {
+    if (++calls > 1) remote.confirmations.get(txid).confirmations = 0;
+    return getTransaction(txid);
+  });
+  await expect(resolveAppAuthorizationIdentities(local.source, local.grant, remote.source)).rejects.toThrow(/changed/);
 });
 
 test("reuses immutable definitions but refreshes confirmation and historical membership, without caching caller mutations", async () => {
@@ -243,7 +279,7 @@ test.each(["chain", "tip"])("rejects a wrong RPC %s", async (failure) => {
   });
   await expect(
     resolveAppAuthorizationIdentities(f.source, f.grant)
-  ).rejects.toThrow(/configured signing system/);
+  ).rejects.toThrow(/configured system/);
 });
 
 test("accepts the same confirmed outpoint at a new height after re-mining", async () => {
@@ -334,13 +370,13 @@ test.each([undefined, TESTNET_VERUS_CHAINID])(
   "resolves an omitted grant system from known testnet context (%s)",
   async (rootSystemID) => {
     const f = fixture();
-    f.grant.data.signingSystemID = undefined;
+    f.grant.data.delegateSystemID = undefined;
     const result = await resolveAppAuthorizationIdentities(
       { ...f.source, rootSystemID },
       f.grant
     );
     expect(result.delegate.systemID).toBe(TESTNET_VERUS_CHAINID);
-    expect(f.grant.data.signingSystemID).toBeUndefined();
+    expect(f.grant.data.delegateSystemID).toBeUndefined();
     expect(f.grant.toPayload()).not.toHaveProperty("s");
   }
 );
@@ -356,7 +392,7 @@ test.each([
   "never substitutes a host chain or different network for an omitted system (%j)",
   async (context) => {
     const f = fixture();
-    f.grant.data.signingSystemID = undefined;
+    f.grant.data.delegateSystemID = undefined;
     await expect(
       resolveAppAuthorizationIdentities({ ...f.source, ...context }, f.grant)
     ).rejects.toThrow();

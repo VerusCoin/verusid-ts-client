@@ -157,7 +157,7 @@ For an external private recipient, the wallet may request a temporary symmetric 
 
 The verifier checks all requested plaintext, metadata, salts, ordered leaf hashes, MMR roots, references, evidence coverage, and multipart structure before funding. SHA-256, SHA-256d, and personalized Blake2b object/MMR hashes are supported. Use inline bytes and explicitly enable `createmmr`. Supplied salts must be exactly 32 bytes per item. Hash-only leaves require a multi-item MMR. Data signatures, signature bindings, prior MMRs, remote filenames, and unsupported metadata are rejected.
 
-The primitives dependency and transitive resolution are pinned to `master` commit `f7de920e32e8d4778356c18ce8bb6d3a22ec72a3`, which includes the merged identity-registration changes. `yarn update-verus-libs` follows `master` for primitives. Its MMR CLI parser now rejects bare strings, per-item metadata, prior MMRs, and `serializedbase64`; use `{ message: text }` or `{ serializedhex: hex }`. Single `messagebase64` uploads remain supported. The SDK also accepts already-decoded typed Buffer payloads locally, including MMR RAWSTRING/BASE64, without converting them back into RPC requests. These local inputs do not imply daemon CLI support.
+The primitives dependency and transitive resolution are pinned to commit `d65941b7abb9df06eb5b3e87a4dabf223debbf74` on VerusCoin's `verus-typescript-primitives` master branch. `yarn update-verus-libs` follows that branch. Its MMR CLI parser now rejects bare strings, per-item metadata, prior MMRs, and `serializedbase64`; use `{ message: text }` or `{ serializedhex: hex }`. Single `messagebase64` uploads remain supported. The SDK also accepts already-decoded typed Buffer payloads locally, including MMR RAWSTRING/BASE64, without converting them back into RPC requests. These local inputs do not imply daemon CLI support.
 
 Descriptor and VDXF `fromJson`/`toJson` now use the lossless daemon representation: raw strings are hexadecimal, tagged bytes are numeric, and fields or sequences the daemon would drop or reorder are rejected. Native binary values, including tagged byte vectors and descriptor VDXF keys, remain usable in local uploads. The SDK preserves their bytes without a JSON round-trip and resolves compact FQN keys to ordinary VDXF keys. Use constructors/binary serialization when a value has no lossless JSON form; identity signing-policy checks also work with such content.
 
@@ -340,10 +340,11 @@ import { createAppAuthorizationRequest } from 'verusid-ts-client';
 
 const request = createAppAuthorizationRequest({
   appID,
-  delegate: { systemID: requestSigningSystemID, identityID: delegateID },
+  delegate: { systemID: delegateSystemID, identityID: delegateID },
+  delegatorSystemID, // Optional when the app and delegate use the same system.
   requestID,
   expiryTime: new BN(expiryUnixSeconds),
-  offeredIdentities: approvedOffers, // { role, identity: canonicalIAddress }[]
+  offeredIdentities: approvedOffers, // Storage offers may also specify systemID.
   requiresSharedStorage: true,
   encryptResponseToAddress: appResponseRecipient, // SaplingPaymentAddress
 });
@@ -359,18 +360,35 @@ authorization. The factory supplies the standard app-scoped viewing channel when
 `appEncryption` is omitted: derivation index zero and no spending key request.
 Explicit channel settings must use the same request ID and encrypted response
 recipient. A response recipient is mandatory; it may be supplied on the envelope
-or inferred from explicit `appEncryption` details. All user and storage identities
-resolve on the request-signing system.
+or inferred from explicit `appEncryption` details. The selected user signs on the
+delegate's system. The app identity and each storage identity default to that
+system. Set `delegatorSystemID` for an app on another system, or set `systemID`
+on an individual storage offer.
 
 `validateAppAuthorizationRequest(request, { maxRequestBytes, maxGiftBytes })`
 performs structural admission and current expiry checks. Enforce transport byte
 limits before parsing too. `verifyGenericRequest(request)` additionally verifies
 the actual signed-height signature, the delegate's current signing threshold,
-and the app's identity on the request-signing system. Authorization requests
-cannot use `acceptUnsigned`. No existing grant is needed for this bootstrap path.
+and the app identity on the resolved delegator system. For a cross-system app,
+pass a final `resolveSystem(systemID)` callback that returns a configured
+`VerusIdInterface` or a promise for one. For example, given a map of the
+wallet's configured clients:
+
+```typescript
+const resolveSystem = (systemID: string) => {
+  const client = clientsBySystemID.get(systemID);
+  if (!client) throw new Error(`No configured RPC client for ${systemID}`);
+  return client;
+};
+const admitted = await delegateClient.verifyGenericRequest(
+  request, undefined, undefined, undefined, false, resolveSystem
+);
+```
+
+Bootstrap requires a signed request and can run before a grant exists.
 
 Initial authorization and every later delegated request also read A's current,
-confirmed effective CMM on D's signing system, filtered by the reserved
+confirmed effective CMM on the delegator system, filtered by the reserved
 `vrsc::identity.profile.delegator` key. Any presence, including empty, malformed
 or encrypted values, throws `UnsupportedDelegatorProfileError` with code
 `UNSUPPORTED_DELEGATOR_PROFILE`. No profile content is decoded. Failed or
@@ -384,7 +402,7 @@ Repeat admission on continuation and immediately before grant submission or
 sensitive execution. `assertAppDelegatorProfileSupportedV1(source, delegator)`
 exposes the same state check for those integration points. The lower-level
 `verifyDelegatedAppAuthorization` requires a `verifyDelegatorProfile` callback;
-use this helper with the configured request-system RPC source. The high-level
+use this helper with the configured delegator-system RPC source. The high-level
 `verifyDelegatedGenericRequest` supplies it automatically and rechecks after
 wallet/control callbacks. A failed delegated check must never select a broader
 scope as a fallback.
@@ -394,13 +412,15 @@ available, an appropriate signed completion can use the existing `REJECTED`
 outcome; no new response error field or outcome is introduced. Completion
 correlation remains available even when a profile prevents further authorization.
 
-After explicit user review, use `loadAuthorizationIdentity` to retain the exact
-reviewed delegate revision as the grant baseline. `loadOriginalAuthorizationIdentity`
-resolves that outpoint later, including same-block history, without substituting
-current state. `inspectAuthorizationSigners` exposes distinct verified key IDs
-and checks the original/current authority intersection at the larger threshold.
-All identity loaders require `{ rpc: client.interface, systemID: await client.getChainId() }`
-as the source; the identity's home `systemid` is not its lookup-chain context.
+After explicit user review, record both defining outpoints in the grant as
+`delegateRevision` and `delegatorRevision`. To recover the approved identities,
+call `resolveAppAuthorizationIdentities(delegateSource, credential, delegatorSource?)`.
+Supply the third argument when the delegator is on another system. Each source
+identifies its RPC client and chain, e.g.
+`{ rpc: client.interface, systemID: await client.getChainId() }`. An omitted
+delegate system on a stored grant resolves to the network root (VRSC or VRSCTEST).
+`inspectAuthorizationSigners` checks the original/current authority intersection
+at the larger threshold.
 
 For later requests, every delegated handler should call
 `verifyDelegatedGenericRequest(request, options)` immediately before sensitive
@@ -409,14 +429,17 @@ execution or key release:
 ```typescript
 const accepted = await delegateClient.verifyDelegatedGenericRequest(request, {
   user: selectedUser, // { identityID, systemID }
+  resolveSystem,
   records: decodeAppAuthorizationRecords(decryptedCredentialEntries),
   verifyUserControl: async user => wallet.checkCurrentIndependentUserControl(user),
   verifyStorageControl: async (binding, keys) => {
-    const current = await loadAuthorizationIdentity(requestSystemSource, {
-      systemID: binding.data.storageSystemID,
-      identityID: binding.data.storageID,
-    });
-    return verifyAppAuthorizationStorageState(binding, keys, current) &&
+    const systemID = binding.getSystemID(delegateSystemID);
+    const client = await resolveSystem(systemID);
+    const current = await loadIdentityRevision(
+      { rpc: client.interface, systemID: await client.getChainId() },
+      { systemID, identityID: binding.data.storageID }
+    );
+    return verifyAppAuthorizationStorageState(binding, keys, current, delegateSystemID) &&
       await wallet.checkIndependentStorageAuthorities(binding);
   },
 });
@@ -449,8 +472,9 @@ effects, reconcile retries using the original transactions, and retain the exact
 prepared response for delivery retries. This helper does not store consumed IDs;
 a wallet-local replay store does not guarantee exactly-once execution across devices.
 
-Combine the reviewed identity handoff, storage-key edits, and grant credentials
-in one identity-update transaction. `createUpdateIdentitiesTransaction` accepts
+Combine same-system identity handoff, storage-key edits, and grant credentials
+in one identity-update transaction. Any required remote storage-key changes
+need a separate transaction on that system. `createUpdateIdentitiesTransaction` accepts
 one or more existing identities and retains one verified funding approval.
 For a native gift sweep, `useAllFundingInputs: true` spends every verified ordinary
 native input and returns change to the wallet. The optional `nativeFee` is an exact
@@ -459,10 +483,16 @@ allowance as the fee; this is local policy, not an RPC quote. `maxFee` only caps
 the selected fee. Show the exact returned fee before signing.
 
 After confirmation, prepare success with
-`createAppAuthorizationResponse(request, { user, outcome, storageBindings, appEncryptionResponse })`.
-The correlated `appEncryptionResponse` must contain encrypted channel data;
-non-success outcomes cannot include it. Encrypt the whole response to the signed
-recipient, then sign it using `userClient.signGenericResponse`. U must be on the
+`createAppAuthorizationResponse(request, { user, outcome, storageIDs, appEncryptionResponse })`.
+The v1 outcomes are `SUCCESS` (0), `REJECTED` (1), and `FAILED` (2).
+On success, provide the correlated encrypted channel response and, if storage
+was approved, a nonempty list of `{ storageID, systemID? }` compact I-addresses.
+A request requiring shared storage must receive at least one approved ID for success.
+Each omitted system inherits the original delegate's signing system. Rejection
+and failure carry only the outcome in the authorization details. Every outcome
+is correlated to the retained signed request using `request.getRawDataSha256(true)`.
+Encrypt the whole response to the signed recipient, then sign it using
+`userClient.signGenericResponse`. U must be on the
 request-signing system and satisfy the signed recipient constraints. Final
 correlation remains valid after expiry for a previously admitted/submitted job;
 the wallet must establish that timely submission and confirmation itself. The

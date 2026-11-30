@@ -15,6 +15,8 @@ export interface AppAuthorizationRequestOptions {
 }
 export interface CreateAppAuthorizationRequestParams extends Pick<GenericRequestInterface, "responseURIs" | "encryptResponseToAddress" | "preferredHandler"> {
     appID: string;
+    /** Defaults to the delegate's signing system. */
+    delegatorSystemID?: string;
     delegate: AppAuthorizationIdentity;
     requestID: string;
     recipientConstraints?: AuthenticationRequestDetailsInterface["recipientConstraints"];
@@ -25,6 +27,7 @@ export interface CreateAppAuthorizationRequestParams extends Pick<GenericRequest
     offeredIdentities?: Array<{
         role: AppAuthorizationOfferRole;
         identity: string | CompactIAddressObject;
+        systemID?: string | CompactIAddressObject;
     }>;
     /**
      * Optional settings for the required app-encryption detail. Omission selects
@@ -35,7 +38,7 @@ export interface CreateAppAuthorizationRequestParams extends Pick<GenericRequest
     isTestnet?: boolean;
 }
 export type AppAuthorizationResponseUser = AuthenticationRecipient;
-export interface CreateAppAuthorizationResponseParams extends Omit<AppAuthorizationResponseDetailsInterface, "version" | "flags" | "requestSigningSystemID" | "delegateID" | "grantID"> {
+export interface CreateAppAuthorizationResponseParams extends Pick<AppAuthorizationResponseDetailsInterface, "outcome" | "storageIDs"> {
     user: AppAuthorizationResponseUser;
     createdAt?: BN;
     /**
@@ -44,8 +47,8 @@ export interface CreateAppAuthorizationResponseParams extends Omit<AppAuthorizat
      */
     appEncryptionResponse?: DataResponseOrdinalVDXFObject;
 }
-/** Normalize only the address representation; role validation and deduplication belong to the codec. */
-export declare function normalizeAppAuthorizationOffers(offers: CreateAppAuthorizationRequestParams["offeredIdentities"]): AppAuthorizationOffer[] | undefined;
+/** Normalize addresses and let the codec apply the delegate-system default to storage offers. */
+export declare function normalizeAppAuthorizationOffers(offers: CreateAppAuthorizationRequestParams["offeredIdentities"], delegateSystemID?: string): AppAuthorizationOffer[] | undefined;
 /** Detect the wire ordinal as well as its class so malformed payloads cannot bypass admission. */
 export declare function hasAppAuthorizationRequest(request: GenericRequest): boolean;
 /** Validate signed envelope fields shared by bootstrap, delegated requests and completions. */

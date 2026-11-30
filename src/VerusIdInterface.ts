@@ -119,7 +119,7 @@ import { applyLocalIdentityUpdate, LocalIdentityUpdateResult, validateSupportedI
 import { validateFullIdentityUpdate } from "./identity/fullIdentityUpdateValidation";
 import { MAX_IDENTITY_UPDATE_EXPIRY_DELTA, MIN_IDENTITY_UPDATE_COUNT, MIN_IDENTITY_UPDATE_EXPIRY_DELTA, validateIdentityUpdateTransactionSize } from "./identity/updateLimits";
 import { snapshotRequestValue } from "./utils/requestSnapshot";
-import { createAuthorizationReadScope } from "./authorization/readScope";
+import { AuthorizationReadScope, createAuthorizationReadScope } from "./authorization/readScope";
 import {
   dropEmptyIdentityContent,
   validateIdentityDefinition,
@@ -159,8 +159,12 @@ const IDENTITY_SIGNATURE_TIME_TOLERANCE_SECONDS = SECONDS_PER_HOUR;
 const RESERVE_TRANSFER_DEFAULT_PER_STEP_FEE = new BN(10000, 10);
 const RESERVE_TRANSFER_DESTINATION_BYTE_DIVISOR = 128;
 
+/** Select a trusted client when the signed request places the delegator on another system. */
+export type AuthorizationSystemResolver = (systemID: string) => VerusIdInterface | Promise<VerusIdInterface>;
+
 export interface VerifyDelegatedGenericRequestOptions
-  extends Omit<DelegatedAppAuthorizationOptions, "delegate" | "appID" | "verifyAuthority" | "verifyDelegatorProfile"> {
+  extends Omit<DelegatedAppAuthorizationOptions, "delegate" | "appID" | "delegatorSystemID" | "verifyAuthority" | "verifyDelegatorProfile"> {
+  resolveSystem?: AuthorizationSystemResolver;
   /** Required for request types without a signed authentication expiry. */
   verifyFreshness?: (request: GenericRequest) => Promise<boolean>;
   /** Trusted signing-block time, if already fetched from this RPC endpoint. */
@@ -3203,16 +3207,14 @@ class VerusIdInterface {
     getIdentityResult?: GetIdentityResponse["result"],
     chainIAddr?: string,
     sigBlockTime?: number,
-    acceptUnsigned = false
+    acceptUnsigned = false,
+    resolveSystem?: AuthorizationSystemResolver
   ): Promise<boolean> => {
     if (!VerusIdInterface.validateUnsignedGenericRequest(envelope)) return false;
 
     if (hasAppAuthorizationRequest(envelope)) {
       const request = snapshotRequestValue(envelope);
-      const rpc = this.interface;
-      const configuredChain = rpc.chain;
-      const reads = createAuthorizationReadScope(rpc);
-      const ownsReads = reads.rpc !== rpc;
+      const reads = openAuthorizationReads(this, resolveSystem);
 
       try {
         const context = await this.loadAuthorizationSignatureContext(request, sigBlockTime, false, reads.rpc);
@@ -3221,22 +3223,22 @@ class VerusIdInterface {
 
         // A future profile must not be bypassed by an older authorization flow.
         // Inspect effective current content, not the request's signing-height CMM.
-        await assertAppDelegatorProfileSupportedV1(context.source, {
-          systemID: context.delegate.systemID,
+        const source = await reads.delegatorSource(request, context.source);
+        await assertAppDelegatorProfileSupportedV1(source, {
+          systemID: source.systemID,
           identityID: request.appOrDelegatorID!.toIAddress(),
         });
         validateAppAuthorizationRequest(request);
         if (!envelope.toBuffer().equals(request.toBuffer())) return false;
-        if (ownsReads) await reads.assertCurrent();
+        await reads.assertCurrent();
         validateAppAuthorizationRequest(request);
 
-        return this.interface === rpc && rpc.chain === configuredChain &&
-          envelope.toBuffer().equals(request.toBuffer());
+        return reads.connectionsCurrent() && envelope.toBuffer().equals(request.toBuffer());
       } catch (error) {
         if (error instanceof UnsupportedDelegatorProfileError) throw error;
         return false;
       } finally {
-        if (ownsReads) reads.close();
+        reads.close();
       }
     }
 
@@ -3265,10 +3267,7 @@ class VerusIdInterface {
   ): Promise<boolean> {
     const request = snapshotRequestValue(envelope);
     const retained = snapshotRequestValue(options);
-    const rpc = this.interface;
-    const configuredChain = rpc.chain;
-    const reads = createAuthorizationReadScope(rpc);
-    const ownsReads = reads.rpc !== rpc;
+    const reads = openAuthorizationReads(this, retained.resolveSystem);
 
     try {
       if (hasAppAuthorizationRequest(request) || !request.hasAppOrDelegatorID() ||
@@ -3292,10 +3291,13 @@ class VerusIdInterface {
       const context = await this.loadAuthorizationSignatureContext(request, retained.sigBlockTime, false, reads.rpc);
       if (!context) return false;
 
+      const delegatorSource = await reads.delegatorSource(request, context.source);
+      const appID = request.appOrDelegatorID!.toIAddress();
       const grant = await verifyDelegatedAppAuthorization({
         ...retained,
         delegate: context.delegate,
-        appID: request.appOrDelegatorID!.toIAddress(),
+        appID,
+        delegatorSystemID: delegatorSource.systemID,
         verifyDelegatorProfile: async delegator => {
           // Reuse this phase's effective profile. The final read-scope check
           // rejects any identity update made during asynchronous wallet work.
@@ -3304,19 +3306,19 @@ class VerusIdInterface {
             throw new Error("Delegated request freshness check failed.");
           }
 
-          await assertAppDelegatorProfileSupportedV1(context.source, delegator);
+          await assertAppDelegatorProfileSupportedV1(delegatorSource, delegator);
         },
         verifyAuthority: async credential => {
-          const appID = request.appOrDelegatorID!.toIAddress();
           // Resolve immutable approval evidence alongside the current profile.
           // The scope shares reads across candidates and checks freshness once.
           const [identities, currentDelegator] = await Promise.all([
             resolveAppAuthorizationIdentities(
               { ...context.source, rootSystemID: retained.rootSystemID },
-              credential
+              credential,
+              delegatorSource
             ),
-            assertAppDelegatorProfileSupportedV1(context.source, {
-              identityID: appID, systemID: context.delegate.systemID,
+            assertAppDelegatorProfileSupportedV1(delegatorSource, {
+              identityID: appID, systemID: delegatorSource.systemID,
             }),
           ]);
           if (identities.delegateID !== context.delegate.identityID ||
@@ -3329,10 +3331,9 @@ class VerusIdInterface {
       });
 
       if (grant == null || !envelope.toBuffer().equals(request.toBuffer())) return false;
-      if (ownsReads) await reads.assertCurrent();
+      await reads.assertCurrent();
 
-      return isUnexpired() && this.interface === rpc &&
-        rpc.chain === configuredChain && envelope.toBuffer().equals(request.toBuffer()) &&
+      return isUnexpired() && reads.connectionsCurrent() && envelope.toBuffer().equals(request.toBuffer()) &&
         options.user.identityID === retained.user.identityID &&
         options.user.systemID === retained.user.systemID &&
         options.rootSystemID === retained.rootSystemID;
@@ -3340,7 +3341,7 @@ class VerusIdInterface {
       if (error instanceof UnsupportedDelegatorProfileError) throw error;
       return false;
     } finally {
-      if (ownsReads) reads.close();
+      reads.close();
     }
   }
 
@@ -3446,6 +3447,61 @@ class VerusIdInterface {
   }
 
   verifyGenericResponse = this.verifyGenericEnvelope<GenericResponse>;
+}
+
+/** Share reads on a single chain and recheck every participating chain before admission. */
+function openAuthorizationReads(client: VerusIdInterface, resolveSystem?: AuthorizationSystemResolver) {
+  const connections: {
+    client: VerusIdInterface;
+    rpc: RegistrationRpc;
+    chain: string;
+    endpoint: string | undefined;
+    reads: AuthorizationReadScope<RegistrationRpc>;
+  }[] = [];
+
+  function open(connection: VerusIdInterface) {
+    const rpc = connection.interface;
+    const reads = createAuthorizationReadScope(rpc);
+    connections.push({
+      client: connection, rpc, reads,
+      chain: rpc.chain,
+      endpoint: rpc.instance?.defaults?.baseURL,
+    });
+    return reads.rpc;
+  }
+
+  return {
+    rpc: open(client),
+    async delegatorSource(request: GenericRequest, delegate: { rpc: RegistrationRpc; systemID: string }) {
+      const systemID = request.getDelegatorSystemID();
+      if (systemID === delegate.systemID) return delegate;
+      if (!resolveSystem) throw new Error("A client for the delegator system is required.");
+
+      // The profile lookup checks the remote tip. Check the signing RPC's actual chain as well.
+      const [remote, tip] = await Promise.all([resolveSystem(systemID), delegate.rpc.getInfo()]);
+      if (tip.error || tip.result?.chainid !== delegate.systemID) {
+        throw new Error("The signing RPC does not match the delegate system.");
+      }
+      const rpc = open(remote);
+      if (await remote.getChainId() !== systemID) {
+        throw new Error("The selected RPC does not match the delegator system.");
+      }
+      return { rpc, systemID };
+    },
+    assertCurrent() {
+      return Promise.all(connections.map(({ rpc, reads }) => rpc === reads.rpc ? undefined : reads.assertCurrent()));
+    },
+    connectionsCurrent() {
+      return connections.every(({ client, rpc, chain, endpoint }) =>
+        client.interface === rpc && rpc.chain === chain && rpc.instance?.defaults?.baseURL === endpoint
+      );
+    },
+    close() {
+      for (const { rpc, reads } of connections) {
+        if (rpc !== reads.rpc) reads.close();
+      }
+    },
+  };
 }
 
 export default VerusIdInterface

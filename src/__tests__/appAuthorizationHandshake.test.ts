@@ -10,7 +10,6 @@ import {
   AppAuthorizationOfferRole,
   AppAuthorizationRequestDetails,
   AppAuthorizationRequestOrdinalVDXFObject,
-  AppAuthorizationResponseOrdinalVDXFObject,
   AuthenticationRequestOrdinalVDXFObject,
   CompactIAddressObject,
   GenericRequest,
@@ -106,25 +105,38 @@ test("gift templates default to 24 hours and fresh cryptographic salts, preservi
   );
 });
 
-test("offer normalization preserves inventory order and compatible roles while rejecting duplicates and selectors", () => {
-  const offers = normalizeAppAuthorizationOffers([
-    { role: AppAuthorizationOfferRole.STORAGE, identity: address(8) },
-    { role: AppAuthorizationOfferRole.AUTHORITY, identity: address(9) },
-    { role: AppAuthorizationOfferRole.REVOCATION, identity: address(9) },
-  ])!;
+test("offers retain order and distinguish storage identities by their resolved system", () => {
+  const offers = normalizeAppAuthorizationOffers(
+    [
+      {
+        role: AppAuthorizationOfferRole.STORAGE,
+        identity: address(8),
+        systemID: delegate.systemID,
+      },
+      {
+        role: AppAuthorizationOfferRole.STORAGE,
+        identity: address(8),
+        systemID: address(3),
+      },
+      { role: AppAuthorizationOfferRole.AUTHORITY, identity: address(9) },
+      { role: AppAuthorizationOfferRole.REVOCATION, identity: address(9) },
+    ],
+    delegate.systemID
+  )!;
 
   expect(offers.map((offer) => offer.identity.address)).toEqual([
+    address(8),
     address(8),
     address(9),
     address(9),
   ]);
+  expect(offers[0].systemID).toBeUndefined();
+  expect(offers[1].systemID!.address).toBe(address(3));
   expect(() => normalizeAppAuthorizationOffers([offers[0], offers[0]])).toThrow(
     /Duplicate/
   );
   expect(() =>
-    normalizeAppAuthorizationOffers([
-      { ...offers[0], systemID: address(1) } as any,
-    ])
+    normalizeAppAuthorizationOffers([{ ...offers[2], systemID: address(3) }])
   ).toThrow();
   expect(() =>
     normalizeAppAuthorizationOffers([
@@ -258,13 +270,13 @@ test("success selects a user on the request system and permits a response after 
   expect(response.signature!.systemID.address).toBe(
     request.signature!.systemID.address
   );
-  expect(response.requestHash).toEqual(request.getRawDataSha256());
+  expect(response.requestHash).toEqual(request.getRawDataSha256(true));
   expect(() =>
     validateAppAuthorizationRequest(request, { now: EXPIRY_TIME + 1 })
   ).toThrow(/expired/);
 });
 
-test("response correlation binds selected user, app, delegate, original signing system, request and derived grant ID", () => {
+test("response correlation binds the selected user, delegator and signed request", () => {
   for (const alter of [
     (response: ReturnType<typeof createAppAuthorizationResponse>) => {
       response.signature!.identityID = CompactIAddressObject.fromAddress(
@@ -286,19 +298,8 @@ test("response correlation binds selected user, app, delegate, original signing 
       response.signature!.signatureAsVch = Buffer.alloc(0);
     },
     (response: ReturnType<typeof createAppAuthorizationResponse>) => {
-      (
-        response.details[0] as AppAuthorizationResponseOrdinalVDXFObject
-      ).data.delegateID = address(9);
-    },
-    (response: ReturnType<typeof createAppAuthorizationResponse>) => {
-      (
-        response.details[0] as AppAuthorizationResponseOrdinalVDXFObject
-      ).data.requestSigningSystemID = address(9);
-    },
-    (response: ReturnType<typeof createAppAuthorizationResponse>) => {
-      (
-        response.details[0] as AppAuthorizationResponseOrdinalVDXFObject
-      ).data.grantID = "ab".repeat(32);
+      response.delegatorSystemID = address(9);
+      response.setFlags();
     },
   ]) {
     const { request, response } = makeResponse();
@@ -307,6 +308,17 @@ test("response correlation binds selected user, app, delegate, original signing 
       validateAppAuthorizationResponse(response, request, user)
     ).toThrow();
   }
+
+  const { request, response } = makeResponse();
+  request.signature!.signatureAsVch = Buffer.from("other signed request");
+  expect(() =>
+    validateAppAuthorizationResponse(response, request, user)
+  ).toThrow(/outstanding request/);
+
+  response.requestHash = request.getRawDataSha256();
+  expect(() =>
+    validateAppAuthorizationResponse(response, request, user)
+  ).toThrow(/outstanding request/);
 });
 
 test("recipient alternatives are ORed within type, with every type required and immediate parent checked", () => {
@@ -342,32 +354,48 @@ test("recipient alternatives are ORed within type, with every type required and 
   expect(() => admit(request)).toThrow(/Unsupported authentication/);
 });
 
-test("required storage cannot complete without bindings and unsuccessful outcomes cannot claim a grant", () => {
+test("required storage needs approved storage IDs and unsuccessful outcomes omit them", () => {
   const request = makeRequest({ requiresSharedStorage: true });
-  expect(() => makeResponse(request)).toThrow(/Incomplete success/);
+  expect(() => makeResponse(request)).toThrow(/requires storage IDs/);
 
   const response = createAppAuthorizationResponse(request, {
     user,
-    outcome: AppAuthorizationOutcome.CANCELLED,
+    outcome: AppAuthorizationOutcome.REJECTED,
   });
   response.signature!.signatureAsVch = Buffer.from("structural-test-signature");
   expect(
-    validateAppAuthorizationResponse(response, request, user).grantID
+    validateAppAuthorizationResponse(response, request, user).storageIDs
   ).toBeUndefined();
   expect(() =>
     createAppAuthorizationResponse(request, {
       user,
-      outcome: AppAuthorizationOutcome.CANCELLED,
-      grantTransaction: { txid: "ab".repeat(32), vout: 0 },
+      outcome: AppAuthorizationOutcome.REJECTED,
+      storageIDs: [
+        { storageID: CompactIAddressObject.fromAddress(address(8)) },
+      ],
     })
-  ).toThrow(/Non-success/);
+  ).toThrow(/successful response/);
 });
 
-test("constructed signed wire envelopes retain strict validation and response correlation after decoding", () => {
+test("wire requests and responses preserve remote delegator and storage systems", () => {
+  const delegatorSystemID = address(10);
+  const storageSystemID = CompactIAddressObject.fromAddress(address(11));
+  const storageID = CompactIAddressObject.fromAddress(address(8));
   const original = makeRequest({
+    delegatorSystemID,
     gift: new SpendableKeyDetails({ data: Buffer.from("fixture gift seed") }),
     offeredIdentities: [
       { role: AppAuthorizationOfferRole.AUTHORITY, identity: user.identityID },
+      {
+        role: AppAuthorizationOfferRole.STORAGE,
+        identity: storageID,
+        systemID: delegate.systemID,
+      },
+      {
+        role: AppAuthorizationOfferRole.STORAGE,
+        identity: storageID,
+        systemID: storageSystemID,
+      },
     ],
     recipientConstraints: [
       RecipientConstraint.requiredSystemFromAddress(user.systemID),
@@ -377,15 +405,51 @@ test("constructed signed wire envelopes retain strict validation and response co
   expect(decoded.fromBuffer(original.toBuffer())).toBe(
     original.toBuffer().length
   );
-  expect(() => admit(decoded)).not.toThrow();
+  expect(decoded.getDelegatorSystemID()).toBe(delegatorSystemID);
+  const offers = admit(decoded).authorization.offeredIdentities!;
+  expect(offers[1].systemID).toBeUndefined();
+  expect(offers[2].systemID!.address).toBe(storageSystemID.address);
   expect(getAppAuthorizationOperationID(decoded)).toBe(
     getAppAuthorizationOperationID(original)
   );
 
-  const { response } = makeResponse(decoded);
+  const response = createAppAuthorizationResponse(decoded, {
+    user,
+    outcome: AppAuthorizationOutcome.SUCCESS,
+    storageIDs: [
+      {
+        storageID,
+        systemID: CompactIAddressObject.fromAddress(delegate.systemID),
+      },
+      { storageID, systemID: storageSystemID },
+    ],
+    appEncryptionResponse: encryptedChannel(decoded),
+  });
+  response.signature!.signatureAsVch = Buffer.from(
+    "structural-test-response-signature"
+  );
+  const parsed = new GenericResponse();
+  expect(parsed.fromBuffer(response.toBuffer())).toBe(
+    response.toBuffer().length
+  );
+  expect(parsed.getDelegatorSystemID(delegate.systemID)).toBe(
+    delegatorSystemID
+  );
+  const details = validateAppAuthorizationResponse(parsed, original, user);
+  expect(details.storageIDs!.map((entry) => entry.systemID?.address)).toEqual([
+    undefined,
+    storageSystemID.address,
+  ]);
+
+  // Callers validating a received payload must use the original delegate system.
+  details.storageIDs![1].systemID = CompactIAddressObject.fromAddress(
+    delegate.systemID
+  );
   expect(() =>
-    validateAppAuthorizationResponse(response, original, user)
-  ).not.toThrow();
+    validateAppAuthorizationResponse(parsed, original, user)
+  ).toThrow(/default storage system/);
+  offers[2].systemID = CompactIAddressObject.fromAddress(delegate.systemID);
+  expect(() => admit(decoded)).toThrow(/default storage offer system/);
 });
 
 test("request delivery fields must be covered by their signed presence flags", () => {
@@ -615,7 +679,7 @@ test("only successful authorization responses contain exactly one correlated enc
 
   for (const outcome of [
     AppAuthorizationOutcome.REJECTED,
-    AppAuthorizationOutcome.CANCELLED,
+    AppAuthorizationOutcome.FAILED,
   ]) {
     expect(
       createAppAuthorizationResponse(request, { user, outcome }).details
@@ -656,7 +720,7 @@ test("only successful authorization responses contain exactly one correlated enc
   }
 });
 
-test("authorization completion requires U on the request-signing system even for cancellation", () => {
+test("authorization completion requires U on the request-signing system even for rejection", () => {
   const request = makeRequest();
   expect(() =>
     createAppAuthorizationResponse(request, {
@@ -668,7 +732,7 @@ test("authorization completion requires U on the request-signing system even for
   expect(() =>
     createAppAuthorizationResponse(request, {
       user: { ...user, systemID: address(3) },
-      outcome: AppAuthorizationOutcome.CANCELLED,
+      outcome: AppAuthorizationOutcome.REJECTED,
     })
   ).toThrow(/request-signing system/);
 });

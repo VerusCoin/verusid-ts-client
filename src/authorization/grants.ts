@@ -115,6 +115,8 @@ export interface DelegatedAppAuthorizationOptions {
   /** These bindings must come from the verified envelope, not request display data. */
   delegate: AppAuthorizationIdentity;
   appID: string;
+  /** The signed delegator system override. Omission selects the delegate's system. */
+  delegatorSystemID?: string;
   /** Assert current effective delegator CMM has no unsupported profile marker. */
   verifyDelegatorProfile: (
     delegator: AppAuthorizationIdentity
@@ -201,7 +203,7 @@ export async function verifyDelegatedAppAuthorization(
   options: DelegatedAppAuthorizationOptions
 ): Promise<SourcedAppAuthorizationRecord<AuthorizationCredential> | undefined> {
   // Snapshot before any callback can await or mutate caller-owned records.
-  const { records, user, delegate, appID, rootSystemID } =
+  const { records, user, delegate, appID, rootSystemID, delegatorSystemID } =
     snapshotRequestValue(options);
   const {
     verifyDelegatorProfile,
@@ -211,12 +213,18 @@ export async function verifyDelegatedAppAuthorization(
   } = options;
 
   try {
+    const grantRoot = rootSystemID ?? delegate.systemID;
+    const delegator = {
+      identityID: appID,
+      systemID: delegatorSystemID ?? delegate.systemID,
+    };
     for (const address of [
       user.systemID,
       user.identityID,
       delegate.systemID,
       delegate.identityID,
       appID,
+      delegator.systemID,
     ]) {
       decodeDestination(address, I_ADDR_VERSION);
     }
@@ -253,9 +261,8 @@ export async function verifyDelegatedAppAuthorization(
       JSON.stringify(
         new AuthorizationCredential({
           ...record.data,
-          signingSystemID: record.getSystemID(
-            rootSystemID ?? delegate.systemID
-          ),
+          delegateSystemID: record.getDelegateSystemID(grantRoot),
+          delegatorSystemID: record.getDelegatorSystemID(grantRoot),
         }).toPayload()
       );
 
@@ -264,8 +271,8 @@ export async function verifyDelegatedAppAuthorization(
         entry
       ): entry is SourcedAppAuthorizationRecord<AuthorizationCredential> =>
         entry.record instanceof AuthorizationCredential &&
-        entry.record.getSystemID(rootSystemID ?? delegate.systemID) ===
-          delegate.systemID
+        entry.record.getDelegateSystemID(grantRoot) === delegate.systemID &&
+        entry.record.getDelegatorSystemID(grantRoot) === delegator.systemID
     );
 
     for (const grant of grants) {
@@ -298,7 +305,7 @@ export async function verifyDelegatedAppAuthorization(
         !verifyAppAuthorizationStorageManifest(
           grant.record,
           storageRecords,
-          rootSystemID ?? delegate.systemID
+          grantRoot
         )
       ) {
         continue;
@@ -319,9 +326,7 @@ export async function verifyDelegatedAppAuthorization(
       // The manifest proves record completeness, not relationship suitability.
       if (
         [...bindings.values()].some(
-          ({ data }) =>
-            data.storageSystemID !== delegate.systemID ||
-            data.storageID === user.identityID
+          ({ data }) => data.storageID === user.identityID
         )
       ) {
         continue;
@@ -360,10 +365,7 @@ export async function verifyDelegatedAppAuthorization(
         const appKeyIDs = [
           ...validateIdentityRevision(evidence.delegate, delegate),
         ];
-        validateIdentityRevision(evidence.delegator, {
-          identityID: appID,
-          systemID: delegate.systemID,
-        });
+        validateIdentityRevision(evidence.delegator, delegator);
 
         for (const binding of bindings.values()) {
           if (
@@ -384,10 +386,7 @@ export async function verifyDelegatedAppAuthorization(
       if (storageValid) {
         // Wallet/control callbacks may await user interaction or RPC work.
         // Failure here rejects the entire operation, not just this candidate.
-        await verifyDelegatorProfile({
-          identityID: appID,
-          systemID: delegate.systemID,
-        });
+        await verifyDelegatorProfile(delegator);
         return grant;
       }
     }
