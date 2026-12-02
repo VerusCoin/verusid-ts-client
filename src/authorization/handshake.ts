@@ -89,11 +89,8 @@ export interface CreateAppAuthorizationRequestParams
     systemID?: string | CompactIAddressObject;
   }>;
 
-  /**
-   * Optional settings for the required app-encryption detail. Omission selects
-   * the ordinary app-scoped viewing channel and binds it to this request.
-   */
-  appEncryption?: AppEncryptionRequestDetails;
+  /** Omit for the default app-scoped viewing channel, or pass false to request authorization alone. */
+  appEncryption?: AppEncryptionRequestDetails | false;
 
   requiresSharedStorage?: boolean;
   isTestnet?: boolean;
@@ -111,7 +108,7 @@ export interface CreateAppAuthorizationResponseParams
 
   /**
    * Encrypted channel bytes, correlated to the bundled app-encryption request.
-   * Required for success and forbidden for every other outcome.
+   * Include only for a successful response to a request that bundled app encryption.
    */
   appEncryptionResponse?: DataResponseOrdinalVDXFObject;
 }
@@ -187,12 +184,23 @@ export function validateAppAuthorizationEnvelope(
   }
 }
 
+function isResponseRecipient(value: unknown): value is SaplingPaymentAddress {
+  return (
+    value instanceof SaplingPaymentAddress &&
+    Buffer.isBuffer(value.d) &&
+    value.d.length === SAPLING_DIVERSIFIER_BYTES &&
+    Buffer.isBuffer(value.pkD) &&
+    value.pkD.length === SAPLING_PUBLIC_KEY_BYTES
+  );
+}
+
 /**
  * Validate the app-encryption detail carried by the authorization request.
  * Its correlation ID and encrypted reply destination must match the envelope.
  */
 function validateBundledEncryption(
-  request: GenericRequest
+  request: GenericRequest,
+  responseRecipient: SaplingPaymentAddress
 ): AppEncryptionRequestDetails {
   const ordinal = request.details[2];
 
@@ -201,7 +209,9 @@ function validateBundledEncryption(
     !ordinal.type.eq(APP_ENCRYPTION_REQUEST_VDXF_ORDINAL) ||
     !(ordinal.data instanceof AppEncryptionRequestDetails)
   ) {
-    throw new Error("Authorization requires encryption as its third detail.");
+    throw new Error(
+      "The third authorization detail must be an app-encryption request."
+    );
   }
 
   const details = ordinal.data;
@@ -266,14 +276,8 @@ function validateBundledEncryption(
 
   if (
     !details.hasEncryptResponseToAddress() ||
-    !(recipient instanceof SaplingPaymentAddress) ||
-    !request.hasEncryptResponseToAddress() ||
-    !(request.encryptResponseToAddress instanceof SaplingPaymentAddress) ||
-    !Buffer.isBuffer(recipient.d) ||
-    recipient.d.length !== SAPLING_DIVERSIFIER_BYTES ||
-    !Buffer.isBuffer(recipient.pkD) ||
-    recipient.pkD.length !== SAPLING_PUBLIC_KEY_BYTES ||
-    !recipient.toBuffer().equals(request.encryptResponseToAddress.toBuffer())
+    !isResponseRecipient(recipient) ||
+    !recipient.toBuffer().equals(responseRecipient.toBuffer())
   ) {
     throw new Error(
       "Bundled encryption requires the same encrypted response recipient."
@@ -341,25 +345,29 @@ function validateRequest(
   request: GenericRequest,
   options: AppAuthorizationRequestOptions,
   requireSignature: boolean
-): {
-  authentication: AuthenticationRequestDetails;
-  authorization: AppAuthorizationRequestDetails;
-  appEncryption: AppEncryptionRequestDetails;
-} {
+) {
   if (
     !Array.isArray(request.details) ||
-    request.details.length !== 3 ||
+    (request.details.length !== 2 && request.details.length !== 3) ||
     !(request.details[0] instanceof AuthenticationRequestOrdinalVDXFObject) ||
     !(request.details[1] instanceof AppAuthorizationRequestOrdinalVDXFObject) ||
     !request.details[0].type.eq(AUTHENTICATION_REQUEST_VDXF_ORDINAL) ||
     !request.details[1].type.eq(APP_AUTHORIZATION_REQUEST_VDXF_ORDINAL)
   ) {
     throw new Error(
-      "Authorization requires exactly authentication, authorization, then app encryption details."
+      "Authorization requires exactly authentication and authorization, optionally followed by app encryption."
     );
   }
 
   validateAppAuthorizationEnvelope(request, requireSignature);
+
+  const recipient = request.encryptResponseToAddress;
+  if (
+    !request.hasEncryptResponseToAddress() ||
+    !isResponseRecipient(recipient)
+  ) {
+    throw new Error("Authorization requires an encrypted response recipient.");
+  }
 
   const authentication = request.details[0].data;
   const authorization = request.details[1].data;
@@ -415,7 +423,10 @@ function validateRequest(
   ]);
   authorization.validate(request.signature!.systemID.address);
 
-  const appEncryption = validateBundledEncryption(request);
+  const appEncryption =
+    request.details.length === 3
+      ? validateBundledEncryption(request, recipient)
+      : undefined;
 
   if (authorization.gift)
     validateSize(
@@ -440,7 +451,7 @@ export function validateAppAuthorizationRequest(
 ): {
   authentication: AuthenticationRequestDetails;
   authorization: AppAuthorizationRequestDetails;
-  appEncryption: AppEncryptionRequestDetails;
+  appEncryption?: AppEncryptionRequestDetails;
 } {
   return validateRequest(request, options, true);
 }
@@ -468,9 +479,11 @@ export function createAppAuthorizationRequest(
     "preferredHandler",
   ]);
 
+  let appEncryption =
+    params.appEncryption === false ? undefined : params.appEncryption;
   if (
-    params.appEncryption !== undefined &&
-    !(params.appEncryption instanceof AppEncryptionRequestDetails)
+    appEncryption !== undefined &&
+    !(appEncryption instanceof AppEncryptionRequestDetails)
   ) {
     throw new Error("Expected bundled encryption request details.");
   }
@@ -503,20 +516,17 @@ export function createAppAuthorizationRequest(
 
   const requestID = CompactIAddressObject.fromAddress(params.requestID);
   const recipient =
-    params.encryptResponseToAddress ??
-    params.appEncryption?.encryptResponseToAddress;
+    params.encryptResponseToAddress ?? appEncryption?.encryptResponseToAddress;
 
-  if (!(recipient instanceof SaplingPaymentAddress)) {
+  if (!isResponseRecipient(recipient)) {
     throw new Error("Authorization requires an encrypted response recipient.");
   }
 
   // Reuse the ordinary encryption request's default derivation. A caller may
   // supply custom settings; validate them as supplied rather than filling in
   // missing fields or silently repairing their flags.
-  const appEncryption =
-    params.appEncryption ?? new AppEncryptionRequestDetails();
-
   if (params.appEncryption === undefined) {
+    appEncryption = new AppEncryptionRequestDetails();
     appEncryption.requestID = requestID;
     appEncryption.encryptResponseToAddress = recipient;
     appEncryption.setFlags();
@@ -549,7 +559,9 @@ export function createAppAuthorizationRequest(
         }),
       }),
       new AppAuthorizationRequestOrdinalVDXFObject({ data: authorization }),
-      new AppEncryptionRequestOrdinalVDXFObject({ data: appEncryption }),
+      ...(appEncryption
+        ? [new AppEncryptionRequestOrdinalVDXFObject({ data: appEncryption })]
+        : []),
     ],
   });
 
@@ -627,13 +639,13 @@ function validateResponse(
     delegateSystemID
   );
 
-  // Only success returns channel material, immediately after the authorization
-  // acknowledgment. Other outcomes must contain the acknowledgment alone.
-  const channelRequired = details.outcome === AppAuthorizationOutcome.SUCCESS;
+  const channelRequired =
+    details.outcome === AppAuthorizationOutcome.SUCCESS &&
+    appEncryption !== undefined;
 
   if (response.details.length !== (channelRequired ? 2 : 1)) {
     throw new Error(
-      "Expected the authorization outcome and, only on success, one encrypted channel response."
+      "Expected the authorization outcome, with an encrypted channel response only when requested and successful."
     );
   }
 
@@ -688,7 +700,7 @@ export function validateAppAuthorizationResponse(
 
 /**
  * Build a signing template for the resolved outcome and selected user.
- * Success requires caller-supplied encrypted channel data from the requested derivation.
+ * A successful bundled channel request requires encrypted data from its requested derivation.
  */
 export function createAppAuthorizationResponse(
   request: GenericRequest,

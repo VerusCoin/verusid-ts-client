@@ -29,11 +29,8 @@ export interface CreateAppAuthorizationRequestParams extends Pick<GenericRequest
         identity: string | CompactIAddressObject;
         systemID?: string | CompactIAddressObject;
     }>;
-    /**
-     * Optional settings for the required app-encryption detail. Omission selects
-     * the ordinary app-scoped viewing channel and binds it to this request.
-     */
-    appEncryption?: AppEncryptionRequestDetails;
+    /** Omit for the default app-scoped viewing channel, or pass false to request authorization alone. */
+    appEncryption?: AppEncryptionRequestDetails | false;
     requiresSharedStorage?: boolean;
     isTestnet?: boolean;
 }
@@ -43,7 +40,7 @@ export interface CreateAppAuthorizationResponseParams extends Pick<AppAuthorizat
     createdAt?: BN;
     /**
      * Encrypted channel bytes, correlated to the bundled app-encryption request.
-     * Required for success and forbidden for every other outcome.
+     * Include only for a successful response to a request that bundled app encryption.
      */
     appEncryptionResponse?: DataResponseOrdinalVDXFObject;
 }
@@ -57,7 +54,7 @@ export declare function validateAppAuthorizationEnvelope(envelope: GenericEnvelo
 export declare function validateAppAuthorizationRequest(request: GenericRequest, options?: AppAuthorizationRequestOptions): {
     authentication: AuthenticationRequestDetails;
     authorization: AppAuthorizationRequestDetails;
-    appEncryption: AppEncryptionRequestDetails;
+    appEncryption?: AppEncryptionRequestDetails;
 };
 /** Construct a signing template; use the existing signGenericRequest method to sign it. */
 export declare function createAppAuthorizationRequest(params: CreateAppAuthorizationRequestParams): GenericRequest;
@@ -74,6 +71,6 @@ export declare function getAppAuthorizationOperationID(request: GenericRequest):
 export declare function validateAppAuthorizationResponse(response: GenericResponse, request: GenericRequest, user: AppAuthorizationResponseUser, maxResponseBytes?: number): AppAuthorizationResponseDetails;
 /**
  * Build a signing template for the resolved outcome and selected user.
- * Success requires caller-supplied encrypted channel data from the requested derivation.
+ * A successful bundled channel request requires encrypted data from its requested derivation.
  */
 export declare function createAppAuthorizationResponse(request: GenericRequest, params: CreateAppAuthorizationResponseParams): GenericResponse;

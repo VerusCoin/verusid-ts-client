@@ -354,16 +354,22 @@ await delegateClient.signGenericRequest(request, delegateWif);
 The helper generates a cryptographically random 32-byte salt. Requests containing
 `gift` default to a signed 24-hour expiry; an explicit expiry overrides that
 default. Requests without gifts require an explicit expiry. Offers do not imply
-storage assignments or required counts. The signed details are exactly
-authentication, authorization, then app encryption, with the gift nested inside
-authorization. The factory supplies the standard app-scoped viewing channel when
-`appEncryption` is omitted: derivation index zero and no spending key request.
-Explicit channel settings must use the same request ID and encrypted response
-recipient. A response recipient is mandatory; it may be supplied on the envelope
-or inferred from explicit `appEncryption` details. The selected user signs on the
-delegate's system. The app identity and each storage identity default to that
-system. Set `delegatorSystemID` for an app on another system, or set `systemID`
-on an individual storage offer.
+storage assignments or required counts.
+
+The first two signed details are authentication and authorization. Any gift is
+nested inside authorization. By default, the factory adds an app encryption
+request as the third detail for the standard app-scoped viewing channel
+(derivation index zero, viewing keys only). Set `appEncryption: false` to send
+just the first two details. Use the three-detail form with wallets that require
+a bundled channel.
+
+Both forms require a signed Sapling recipient for the encrypted response
+details. With `appEncryption: false`, supply `encryptResponseToAddress` on the
+envelope. Explicit channel settings must use the same request ID and recipient
+as the envelope. The factory can infer the envelope recipient from those settings.
+The selected user signs on the delegate's system. The app identity and each
+storage identity default to that system. Set `delegatorSystemID` for an app
+on another system, or set `systemID` on an individual storage offer.
 
 `validateAppAuthorizationRequest(request, { maxRequestBytes, maxGiftBytes })`
 performs structural admission and current expiry checks. Enforce transport byte
@@ -485,20 +491,22 @@ the selected fee. Show the exact returned fee before signing.
 After confirmation, prepare success with
 `createAppAuthorizationResponse(request, { user, outcome, storageIDs, appEncryptionResponse })`.
 The v1 outcomes are `SUCCESS` (0), `REJECTED` (1), and `FAILED` (2).
-On success, provide the correlated encrypted channel response and, if storage
-was approved, a nonempty list of `{ storageID, systemID? }` compact I-addresses.
+On success, a request with an app encryption detail requires its correlated,
+encrypted `appEncryptionResponse`. Omit that field for a two-detail request.
+If storage was approved, supply a nonempty list of
+`{ storageID, systemID? }` compact I-addresses.
 A request requiring shared storage must receive at least one approved ID for success.
 Each omitted system inherits the original delegate's signing system. Rejection
 and failure carry only the outcome in the authorization details. Every outcome
 is correlated to the retained signed request using `request.getRawDataSha256(true)`.
-Encrypt the whole response to the signed recipient, then sign it using
-`userClient.signGenericResponse`. U must be on the
-request-signing system and satisfy the signed recipient constraints. Final
-correlation remains valid after expiry for a previously admitted/submitted job;
+For every outcome, encrypt the complete response detail list to the signed
+recipient, then sign the resulting envelope using `userClient.signGenericResponse`.
+U must be on the request-signing system and satisfy the signed recipient
+constraints. Final correlation remains valid after expiry for a previously admitted/submitted job;
 the wallet must establish that timely submission and confirmation itself. The
 acknowledgment is not a credential for subsequent requests.
 
-Completion verification requires the fifth argument to decrypt the signed encrypted response:
+Pass a decryption callback as the fifth argument to verify a completion.
 
 ```ts
 const valid = await userClient.verifyAppAuthorizationResponse(
@@ -517,8 +525,8 @@ decryption: one VDXF-tagged `DataDescriptor` whose `objectdata` holds the origin
 response details bytes, matching Mobile's `encryptDataBufferToDescriptor` flow.
 The SDK verifies the original ciphertext signature before invoking the adapter,
 unwraps and validates the plaintext, and refreshes U's authority after decryption.
-Keep the original signed response intact. Missing or failed decryption rejects
-encrypted completions; plaintext completions do not invoke the callback. Apply
+Keep the original signed response intact. Verification rejects plaintext
+completions and requires successful decryption of the response details. Apply
 transport size limits before decoding the response.
 
 Use the existing local identity-update builders for gifts, storage changes, grant

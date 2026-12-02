@@ -33,6 +33,7 @@ import VerusIdInterface, {
   VerifyDelegatedGenericRequestOptions,
 } from "../VerusIdInterface";
 import {
+  CreateAppAuthorizationRequestParams,
   createAppAuthorizationRequest,
   createAppAuthorizationResponse,
 } from "../authorization/handshake";
@@ -166,12 +167,12 @@ async function request(
   bootstrap = true,
   recipientConstraints?: RecipientConstraint[],
   delegateSystemID = SYSTEM,
-  delegatorSystemID?: string
+  options: Pick<CreateAppAuthorizationRequestParams, "delegatorSystemID" | "appEncryption"> = {}
 ) {
   const envelope = createAppAuthorizationRequest({
     appID: APP,
     delegate: { systemID: delegateSystemID, identityID: DELEGATE },
-    delegatorSystemID,
+    ...options,
     requestID: identityAddress(6),
     createdAt: new BN(NOW),
     expiryTime: new BN(NOW + 3600),
@@ -239,7 +240,7 @@ describe("authorization admission through VerusIdInterface", () => {
     const delegate = fixture();
     const systemID = identityAddress(9);
     const delegator = fixture(systemID);
-    const envelope = await request(delegate.client, delegate.signed, bootstrap, undefined, SYSTEM, systemID);
+    const envelope = await request(delegate.client, delegate.signed, bootstrap, undefined, SYSTEM, { delegatorSystemID: systemID });
     const resolveSystem = jest.fn(async () => delegator.client);
     const options = approval(delegate.original, systemID);
     const verify = () => bootstrap
@@ -809,7 +810,7 @@ describe("signed completion correlation", () => {
   async function encryptedCompletion(
     detailsBytes = (response: GenericResponse) => response.getDetailsBuffer(),
     encodePlaintext = (wrapper: VDXFDataDescriptor) => wrapper.toBuffer(),
-    delegatorSystemID?: string
+    options: Pick<CreateAppAuthorizationRequestParams, "delegatorSystemID" | "appEncryption"> = {}
   ) {
     const delegate = fixture();
     const envelope = await request(delegate.client, delegate.signed, true, [
@@ -817,7 +818,7 @@ describe("signed completion correlation", () => {
         type: RecipientConstraint.REQUIRED_PARENT,
         identity: CompactIAddressObject.fromAddress(SYSTEM),
       }),
-    ], SYSTEM, delegatorSystemID);
+    ], SYSTEM, options);
     envelope.encryptResponseToAddress =
       SaplingPaymentAddress.fromAddressString(TEST_SAPLING_ADDR);
     envelope.setHasEncryptResponseToAddress();
@@ -831,7 +832,7 @@ describe("signed completion correlation", () => {
     const response = createAppAuthorizationResponse(envelope, {
       user: { ...RESPONSE_USER, parentID: SYSTEM },
       outcome: AppAuthorizationOutcome.SUCCESS,
-      appEncryptionResponse: channelResponse(envelope),
+      appEncryptionResponse: options.appEncryption === false ? undefined : channelResponse(envelope),
       createdAt: new BN(NOW),
     });
 
@@ -888,6 +889,7 @@ describe("signed completion correlation", () => {
 
     return {
       ...user,
+      delegateClient: delegate.client,
       request: envelope,
       response: received,
       selectedUser: { ...RESPONSE_USER },
@@ -895,12 +897,12 @@ describe("signed completion correlation", () => {
     };
   }
 
-  test("rejects a plaintext completion when the signed request requires encryption before RPC or decryption", async () => {
-    const f = await encryptedCompletion();
+  test.each([undefined, false] as const)("rejects a plaintext completion before RPC or decryption (appEncryption=%s)", async appEncryption => {
+    const f = await encryptedCompletion(undefined, undefined, { appEncryption });
     const response = createAppAuthorizationResponse(f.request, {
       user: { ...RESPONSE_USER, parentID: SYSTEM },
       outcome: AppAuthorizationOutcome.SUCCESS,
-      appEncryptionResponse: channelResponse(f.request),
+      appEncryptionResponse: appEncryption === false ? undefined : channelResponse(f.request),
       createdAt: new BN(NOW),
     });
     await f.client.signGenericResponse(
@@ -978,7 +980,7 @@ describe("signed completion correlation", () => {
   });
 
   test.each([undefined, identityAddress(9)])("verifies signed encrypted completion after a wire roundtrip (delegator system %s)", async systemID => {
-    const f = await encryptedCompletion(undefined, undefined, systemID);
+    const f = await encryptedCompletion(undefined, undefined, { delegatorSystemID: systemID });
     const responseBytes = f.response.toBuffer();
     const requestBytes = f.request.toBuffer();
 
@@ -995,6 +997,25 @@ describe("signed completion correlation", () => {
     expect(f.response.detailsAreEncrypted()).toBe(true);
     expect(f.response.toBuffer()).toEqual(responseBytes);
     expect(f.request.toBuffer()).toEqual(requestBytes);
+  });
+
+  test("admits a signed two-detail request and verifies its encrypted authorization-only success", async () => {
+    const f = await encryptedCompletion(response => {
+      expect(response.details).toHaveLength(1);
+      expect(response.details[0]).toBeInstanceOf(AppAuthorizationResponseOrdinalVDXFObject);
+      return response.getDetailsBuffer();
+    }, undefined, { appEncryption: false });
+
+    const received = new GenericRequest();
+    const wire = f.request.toBuffer();
+    expect(received.fromBuffer(wire)).toBe(wire.length);
+    expect(received.details).toHaveLength(2);
+    expect(await f.delegateClient.verifyGenericRequest(received)).toBe(true);
+    expect(f.response.detailsAreEncrypted()).toBe(true);
+    expect(await f.client.verifyAppAuthorizationResponse(
+      f.response, received, f.selectedUser, NOW, f.decrypt
+    )).toBe(true);
+    expect(f.decrypt).toHaveBeenCalledTimes(1);
   });
 
   test.each(["ciphertext", "signature", "currentUser"])(

@@ -543,7 +543,7 @@ function encryptedChannel(request: GenericRequest) {
   });
 }
 
-test("authorization defaults to its required encrypted channel and preserves wire round trips", () => {
+test("authorization defaults to a viewing channel and preserves wire round trips", () => {
   expect(admit(makeRequest()).authorization.version.eqn(1)).toBe(true);
   const request = makeRequest();
   const { authorization, appEncryption } = admit(request);
@@ -551,9 +551,9 @@ test("authorization defaults to its required encrypted channel and preserves wir
     authorization.version.eq(AppAuthorizationRequestDetails.VERSION_CURRENT)
   ).toBe(true);
   expect(appEncryption).toBe(request.details[2].data);
-  expect(appEncryption.derivationNumber.isZero()).toBe(true);
-  expect(appEncryption.returnESK()).toBe(false);
-  expect(appEncryption.encryptResponseToAddress!.toBuffer()).toEqual(
+  expect(appEncryption?.derivationNumber.isZero()).toBe(true);
+  expect(appEncryption?.returnESK()).toBe(false);
+  expect(appEncryption?.encryptResponseToAddress?.toBuffer()).toEqual(
     request.encryptResponseToAddress!.toBuffer()
   );
   expect(() => makeRequest({ encryptResponseToAddress: undefined })).toThrow(
@@ -572,10 +572,13 @@ test("authorization defaults to its required encrypted channel and preserves wir
 
   for (const change of [
     (value: GenericRequest) => {
-      value.details.pop();
+      value.details.splice(1, 1);
     },
     (value: GenericRequest) => {
       value.details.push(value.details[2]);
+    },
+    (value: GenericRequest) => {
+      value.details[2] = new OrdinalVDXFObject();
     },
     (value: GenericRequest) => {
       [value.details[1], value.details[2]] = [
@@ -592,6 +595,84 @@ test("authorization defaults to its required encrypted channel and preserves wir
     change(value);
     expect(() => admit(value)).toThrow();
   }
+});
+
+test("authorization without a channel round-trips the storage approval in one response detail", () => {
+  const request = makeRequest({
+    appEncryption: false,
+    requiresSharedStorage: true,
+  });
+  const decoded = new GenericRequest();
+  const requestBytes = request.toBuffer();
+  expect(decoded.fromBuffer(requestBytes)).toBe(requestBytes.length);
+  expect(decoded.details).toHaveLength(2);
+  expect(admit(decoded).appEncryption).toBeUndefined();
+  expect(decoded.encryptResponseToAddress!.toBuffer()).toEqual(
+    request.encryptResponseToAddress!.toBuffer()
+  );
+
+  const outcome = AppAuthorizationOutcome.SUCCESS;
+  expect(() =>
+    createAppAuthorizationResponse(decoded, { user, outcome })
+  ).toThrow(/requires storage IDs/);
+  const storageID = CompactIAddressObject.fromAddress(address(8));
+  const response = createAppAuthorizationResponse(decoded, {
+    user,
+    outcome,
+    storageIDs: [{ storageID }],
+  });
+  response.signature!.signatureAsVch = Buffer.from("structural-response");
+  const parsed = new GenericResponse();
+  const responseBytes = response.toBuffer();
+  expect(parsed.fromBuffer(responseBytes)).toBe(responseBytes.length);
+  expect(parsed.details).toHaveLength(1);
+  expect(parsed.hasMultiDetails()).toBe(false);
+  const approved = validateAppAuthorizationResponse(parsed, request, user);
+  expect(approved.outcome).toBe(outcome);
+  expect(approved.storageIDs![0].storageID.address).toBe(storageID.address);
+
+  // An unsolicited channel can be validly framed and still violate the request.
+  parsed.details.push(encryptedChannel(request));
+  parsed.setFlags();
+  expect(() => validateAppAuthorizationResponse(parsed, request, user)).toThrow();
+});
+
+test("authorization without a channel still requires the signed response recipient", () => {
+  expect(() =>
+    makeRequest({ appEncryption: false, encryptResponseToAddress: undefined })
+  ).toThrow();
+
+  const request = makeRequest({ appEncryption: false });
+  request.encryptResponseToAddress = undefined;
+  request.flags = request.flags.xor(
+    GenericRequest.FLAG_HAS_ENCRYPT_RESPONSE_TO_ADDRESS
+  );
+  expect(() => admit(request)).toThrow();
+
+  const malformed = makeRequest({ appEncryption: false });
+  malformed.encryptResponseToAddress = new SaplingPaymentAddress({
+    d: Buffer.alloc(10),
+    pkD: Buffer.alloc(33),
+  });
+  expect(() => admit(malformed)).toThrow(/encrypted response recipient/);
+});
+
+test.each([
+  AppAuthorizationOutcome.SUCCESS,
+  AppAuthorizationOutcome.REJECTED,
+  AppAuthorizationOutcome.FAILED,
+])("authorization without a channel rejects channel material for outcome %i", (outcome) => {
+  const request = makeRequest({ appEncryption: false });
+  expect(
+    createAppAuthorizationResponse(request, { user, outcome }).details
+  ).toHaveLength(1);
+  expect(() =>
+    createAppAuthorizationResponse(request, {
+      user,
+      outcome,
+      appEncryptionResponse: encryptedChannel(request),
+    })
+  ).toThrow();
 });
 
 test("explicit channel settings customize the same authorization flow", () => {
@@ -645,7 +726,7 @@ test("authorization binds encryption correlation, recipient, supported flags and
   }
 });
 
-test("only successful authorization responses contain exactly one correlated encrypted channel", () => {
+test("only success returns the requested encrypted channel with matching correlation", () => {
   const user = {
     systemID: delegate.systemID,
     identityID: address(4),
