@@ -5,6 +5,7 @@ import {
   GetBlockRequest,
   GetCurrencyRequest,
   GetIdentityRequest,
+  GetIdentityContentRequest,
   GetInfoRequest,
   GetRawTransactionRequest,
   GetTxOutRequest,
@@ -34,6 +35,7 @@ const requestTypes = {
   getRawTransaction: GetRawTransactionRequest,
   getTxOut: GetTxOutRequest,
   getIdentity: GetIdentityRequest,
+  getIdentityContent: GetIdentityContentRequest,
 };
 
 type ReadMethod = keyof typeof requestTypes;

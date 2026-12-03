@@ -157,7 +157,7 @@ For an external private recipient, the wallet may request a temporary symmetric 
 
 The verifier checks all requested plaintext, metadata, salts, ordered leaf hashes, MMR roots, references, evidence coverage, and multipart structure before funding. SHA-256, SHA-256d, and personalized Blake2b object/MMR hashes are supported. Use inline bytes and explicitly enable `createmmr`. Supplied salts must be exactly 32 bytes per item. Hash-only leaves require a multi-item MMR. Data signatures, signature bindings, prior MMRs, remote filenames, and unsupported metadata are rejected.
 
-The primitives dependency and transitive resolution are pinned to `master` commit `f7de920e32e8d4778356c18ce8bb6d3a22ec72a3`, which includes the merged identity-registration changes. `yarn update-verus-libs` follows `master` for primitives. Its MMR CLI parser now rejects bare strings, per-item metadata, prior MMRs, and `serializedbase64`; use `{ message: text }` or `{ serializedhex: hex }`. Single `messagebase64` uploads remain supported. The SDK also accepts already-decoded typed Buffer payloads locally, including MMR RAWSTRING/BASE64, without converting them back into RPC requests. These local inputs do not imply daemon CLI support.
+The primitives dependency and transitive resolution are pinned to commit `d65941b7abb9df06eb5b3e87a4dabf223debbf74` on VerusCoin's `verus-typescript-primitives` master branch. `yarn update-verus-libs` follows that branch. Its MMR CLI parser now rejects bare strings, per-item metadata, prior MMRs, and `serializedbase64`; use `{ message: text }` or `{ serializedhex: hex }`. Single `messagebase64` uploads remain supported. The SDK also accepts already-decoded typed Buffer payloads locally, including MMR RAWSTRING/BASE64, without converting them back into RPC requests. These local inputs do not imply daemon CLI support.
 
 Descriptor and VDXF `fromJson`/`toJson` now use the lossless daemon representation: raw strings are hexadecimal, tagged bytes are numeric, and fields or sequences the daemon would drop or reorder are rejected. Native binary values, including tagged byte vectors and descriptor VDXF keys, remain usable in local uploads. The SDK preserves their bytes without a JSON round-trip and resolves compact FQN keys to ordinary VDXF keys. Use constructors/binary serialization when a value has no lossless JSON form; identity signing-policy checks also work with such content.
 
@@ -303,6 +303,238 @@ The signer's optional fourth argument verifies the retained approval before and 
 Ordinary canonical P2PKH, P2PK funding, and supported version-3 native/reserve outputs are accounted from their scripts. Unknown or ambiguous scripts, duplicate outpoints or currency-map keys, hidden reserve losses, altered change destinations, and value-bearing identity definition inputs are rejected. An identity definition with a native deposit requires a separate explicitly reviewed workflow. Combined transfers retain each intended payment separately from change; multi-primary identity policies can be approved with both `expectedIdentityPrimaryAddresses` and `expectedIdentityMinimumSignatures`.
 
 The explicit `allowUnverifiedPrevouts` escape hatch is restricted to `NODE_ENV=test` for trusted static fixtures. Enabling it in any other environment throws before RPC work; direct trusted-prevout fallback calls are also guarded. It still performs structural/accounting checks but does not establish raw-prevout authenticity and returns no portable `fundingApproval`. Omitting funding inputs produces an unfunded template, also without an approval. Neither result is suitable for this verified signing/broadcast workflow.
+
+### Shared request and identity helpers
+
+Validation that is independent of app authorization is exported separately:
+
+| Helper | Purpose |
+| --- | --- |
+| `validateAuthenticationRecipient` | Match a selected identity/system/parent against ordinary authentication recipient constraints. Alternatives within one constraint type are OR; different types are AND. |
+| `validateAuthenticationRequestDetails`, `validateAuthenticationExpiry` | Validate authentication fields and enforce an unexpired signed deadline. |
+| `validateSignedGenericEnvelope` | Check supported envelope versions and signed field consistency; it does not verify the signature or impose app-specific requirements. |
+| `loadIdentityRevision`, `loadIdentityRevisionAtOutpoint` | Resolve validated identity state on a configured system, including an exact historical outpoint. |
+| `loadCurrentIdentityContent` | Read filtered effective CMM and return its identity revision, read height and block hash after freshness checks. |
+| `normalizeIdentityKeyID`, `getIdentityPrimaryKeyIDs`, `recoverIdentitySignatureSigners` | Share key membership and distinct-signer evidence across ordinary signatures, registration and delegation. |
+| `snapshotRequestValue` | Detach mutable request data while preserving primitive classes, buffers, BN values and maps. |
+| `getUnixTime` | Get the current time in whole Unix seconds using shared time-unit constants. |
+
+The content loader returns raw CMM values; the calling feature applies credential
+or profile policy. Likewise, signature recovery supplies evidence, and the caller
+enforces its authority thresholds. Authorization uses these same general-purpose
+helpers directly.
+
+Shared time units live in `src/constants/time.ts`; the BN form of JavaScript's
+safe-integer limit lives in `src/constants/numbers.ts`. Feature-specific deadlines
+and protocol limits stay with the policies that define them.
+
+### Persistent app-instance authorization
+
+App-instance authorization is one combined handshake. The experimental request
+has one format, version 1; other versions and obsolete detail shapes reject. `createAppAuthorizationRequest`
+prepares the existing `GenericRequest` envelope; use the existing signer to sign it:
+
+```typescript
+import BN from 'bn.js';
+import { createAppAuthorizationRequest } from 'verusid-ts-client';
+
+const request = createAppAuthorizationRequest({
+  appID,
+  delegate: { systemID: delegateSystemID, identityID: delegateID },
+  delegatorSystemID, // Optional when the app and delegate use the same system.
+  requestID,
+  expiryTime: new BN(expiryUnixSeconds),
+  offeredIdentities: approvedOffers, // Storage offers may also specify systemID.
+  requiresSharedStorage: true,
+  encryptResponseToAddress: appResponseRecipient, // SaplingPaymentAddress
+});
+await delegateClient.signGenericRequest(request, delegateWif);
+```
+
+The helper generates a cryptographically random 32-byte salt. Requests containing
+`gift` default to a signed 24-hour expiry; an explicit expiry overrides that
+default. Requests without gifts require an explicit expiry. Offers do not imply
+storage assignments or required counts.
+
+The first two signed details are authentication and authorization. Any gift is
+nested inside authorization. By default, the factory adds an app encryption
+request as the third detail for the standard app-scoped viewing channel
+(derivation index zero, viewing keys only). Set `appEncryption: false` to send
+just the first two details. Use the three-detail form with wallets that require
+a bundled channel.
+
+Both forms require a signed Sapling recipient for the encrypted response
+details. With `appEncryption: false`, supply `encryptResponseToAddress` on the
+envelope. Explicit channel settings must use the same request ID and recipient
+as the envelope. The factory can infer the envelope recipient from those settings.
+The selected user signs on the delegate's system. The app identity and each
+storage identity default to that system. Set `delegatorSystemID` for an app
+on another system, or set `systemID` on an individual storage offer.
+
+`validateAppAuthorizationRequest(request, { maxRequestBytes, maxGiftBytes })`
+performs structural admission and current expiry checks. Enforce transport byte
+limits before parsing too. `verifyGenericRequest(request)` additionally verifies
+the actual signed-height signature, the delegate's current signing threshold,
+and the app identity on the resolved delegator system. For a cross-system app,
+pass a final `resolveSystem(systemID)` callback that returns a configured
+`VerusIdInterface` or a promise for one. For example, given a map of the
+wallet's configured clients:
+
+```typescript
+const resolveSystem = (systemID: string) => {
+  const client = clientsBySystemID.get(systemID);
+  if (!client) throw new Error(`No configured RPC client for ${systemID}`);
+  return client;
+};
+const admitted = await delegateClient.verifyGenericRequest(
+  request, undefined, undefined, undefined, false, resolveSystem
+);
+```
+
+Bootstrap requires a signed request and can run before a grant exists.
+
+Initial authorization and every later delegated request also read A's current,
+confirmed effective CMM on the delegator system, filtered by the reserved
+`vrsc::identity.profile.delegator` key. Any presence, including empty, malformed
+or encrypted values, throws `UnsupportedDelegatorProfileError` with code
+`UNSUPPORTED_DELEGATOR_PROFILE`. No profile content is decoded. Failed or
+incomplete reads, changed identity revisions and reorganizations reject too;
+absence is not cached. Effective removal permits the ordinary v1 checks again.
+For validated legacy identity versions 1 and 2, Core omits CMM because those
+versions cannot carry it; the loader treats that omission as an empty map.
+Version 3 must still return an explicit CMM object.
+
+Repeat admission on continuation and immediately before grant submission or
+sensitive execution. `assertAppDelegatorProfileSupportedV1(source, delegator)`
+exposes the same state check for those integration points. The lower-level
+`verifyDelegatedAppAuthorization` requires a `verifyDelegatorProfile` callback;
+use this helper with the configured delegator-system RPC source. The high-level
+`verifyDelegatedGenericRequest` supplies it automatically and rechecks after
+wallet/control callbacks. A failed delegated check must never select a broader
+scope as a fallback.
+
+Surface the unsupported error locally. When a suitable independent U is
+available, an appropriate signed completion can use the existing `REJECTED`
+outcome; no new response error field or outcome is introduced. Completion
+correlation remains available even when a profile prevents further authorization.
+
+After explicit user review, record both defining outpoints in the grant as
+`delegateRevision` and `delegatorRevision`. To recover the approved identities,
+call `resolveAppAuthorizationIdentities(delegateSource, credential, delegatorSource?)`.
+Supply the third argument when the delegator is on another system. Each source
+identifies its RPC client and chain, e.g.
+`{ rpc: client.interface, systemID: await client.getChainId() }`. An omitted
+delegate system on a stored grant resolves to the network root (VRSC or VRSCTEST).
+`inspectAuthorizationSigners` checks the original/current authority intersection
+at the larger threshold.
+
+For later requests, every delegated handler should call
+`verifyDelegatedGenericRequest(request, options)` immediately before sensitive
+execution or key release:
+
+```typescript
+const accepted = await delegateClient.verifyDelegatedGenericRequest(request, {
+  user: selectedUser, // { identityID, systemID }
+  resolveSystem,
+  records: decodeAppAuthorizationRecords(decryptedCredentialEntries),
+  verifyUserControl: async user => wallet.checkCurrentIndependentUserControl(user),
+  verifyStorageControl: async (binding, keys) => {
+    const systemID = binding.getSystemID(delegateSystemID);
+    const client = await resolveSystem(systemID);
+    const current = await loadIdentityRevision(
+      { rpc: client.interface, systemID: await client.getChainId() },
+      { systemID, identityID: binding.data.storageID }
+    );
+    return verifyAppAuthorizationStorageState(binding, keys, current, delegateSystemID) &&
+      await wallet.checkIndependentStorageAuthorities(binding);
+  },
+});
+```
+
+The example's `wallet` methods are application callbacks, not library APIs.
+They must check usable private keys, current user/revocation/recovery control and
+dependencies, the selected wallet profile/network, and freshness of the complete
+effective credential view. A watch-only identity is insufficient. Requests with
+authentication details require an unexpired signed expiry. Other request types
+must supply `verifyFreshness`, enforcing their own signed freshness contract; it
+is checked before and after asynchronous verification. Delegation does not bypass
+normal handler validation, user approval, or encryption of sensitive responses.
+Existing unscoped and explicitly self-controlled flows retain their existing
+entry points; a missing or failed grant never selects either as a fallback.
+
+Each decrypted entry supplies `{ credential, source: { identityID, systemID,
+outerKey, storedValue } }`. `storedValue` is the exact original encrypted CMM
+value used for selective removal. Load a complete confirmed effective bucket,
+filtered by the locally derived self-encryption outer key; retain its identity
+outpoint and chain context. Refresh membership after identity changes, deletions,
+profile/encryption-context changes or reorganizations. Do not merge independently
+aggregated height windows. The decoder and verifier do not fetch/decrypt content
+or maintain a membership cache. Required management records must match the
+primitives' committed storage manifest; separate grants are evaluated independently.
+
+`getAppAuthorizationOperationID(request)` binds signer, system and signed request
+data while ignoring signature encoding. Persist/reserve this ID before side
+effects, reconcile retries using the original transactions, and retain the exact
+prepared response for delivery retries. This helper does not store consumed IDs;
+a wallet-local replay store does not guarantee exactly-once execution across devices.
+
+Combine same-system identity handoff, storage-key edits, and grant credentials
+in one identity-update transaction. Any required remote storage-key changes
+need a separate transaction on that system. `createUpdateIdentitiesTransaction` accepts
+one or more existing identities and retains one verified funding approval.
+For a native gift sweep, `useAllFundingInputs: true` spends every verified ordinary
+native input and returns change to the wallet. The optional `nativeFee` is an exact
+atomic amount. When omitted, the SDK deliberately selects its size-aware default
+allowance as the fee; this is local policy, not an RPC quote. `maxFee` only caps
+the selected fee. Show the exact returned fee before signing.
+
+After confirmation, prepare success with
+`createAppAuthorizationResponse(request, { user, outcome, storageIDs, appEncryptionResponse })`.
+The v1 outcomes are `SUCCESS` (0), `REJECTED` (1), and `FAILED` (2).
+On success, a request with an app encryption detail requires its correlated,
+encrypted `appEncryptionResponse`. Omit that field for a two-detail request.
+If storage was approved, supply a nonempty list of
+`{ storageID, systemID? }` compact I-addresses.
+A request requiring shared storage must receive at least one approved ID for success.
+Each omitted system inherits the original delegate's signing system. Rejection
+and failure carry only the outcome in the authorization details. Every outcome
+is correlated to the retained signed request using `request.getRawDataSha256(true)`.
+For every outcome, encrypt the complete response detail list to the signed
+recipient, then sign the resulting envelope using `userClient.signGenericResponse`.
+U must be on the request-signing system and satisfy the signed recipient
+constraints. Final correlation remains valid after expiry for a previously admitted/submitted job;
+the wallet must establish that timely submission and confirmation itself. The
+acknowledgment is not a credential for subsequent requests.
+
+Pass a decryption callback as the fifth argument to verify a completion.
+
+```ts
+const valid = await userClient.verifyAppAuthorizationResponse(
+  response,
+  retainedRequest,
+  user,
+  undefined, // Optional signing-block timestamp; otherwise fetched through RPC.
+  descriptor => wallet.authenticateAndDecryptResponse(descriptor)
+);
+```
+
+`wallet.authenticateAndDecryptResponse` is an application adapter. It receives a
+detached encrypted `DataDescriptor` and must authenticate its ciphertext using
+the intended response recipient's key. Return the raw plaintext `Buffer` from
+decryption: one VDXF-tagged `DataDescriptor` whose `objectdata` holds the original
+response details bytes, matching Mobile's `encryptDataBufferToDescriptor` flow.
+The SDK verifies the original ciphertext signature before invoking the adapter,
+unwraps and validates the plaintext, and refreshes U's authority after decryption.
+Keep the original signed response intact. Verification rejects plaintext
+completions and requires successful decryption of the response details. Apply
+transport size limits before decoding the response.
+
+Use the existing local identity-update builders for gifts, storage changes, grant
+writes and removals. Base updates on the actual identity transaction so opaque
+fields and private addresses survive. Supply only intended new CMM operations;
+never replay the aggregated content map. Durable gift jobs, encrypted persistence,
+explicit authorization review, control-transfer confirmation and broadcast
+reconciliation remain the integrating wallet's responsibility.
 
 ## Contributing
 

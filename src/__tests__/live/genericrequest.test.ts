@@ -29,8 +29,7 @@ describe('verifyGenericRequest details validation', () => {
       },
       "UrEJQMk9PD4Fo9i8FNb1ZSFRrC9TrD4j6CGbFvbFHVH83bStroHH",
       TEST_ID,
-      18167,
-      VERUSTEST_I_ADDR
+      18167
     );
   }
 
@@ -319,8 +318,7 @@ describe('verifyGenericRequest acceptUnsigned param', () => {
       },
       "UrEJQMk9PD4Fo9i8FNb1ZSFRrC9TrD4j6CGbFvbFHVH83bStroHH",
       TEST_ID,
-      18167,
-      VERUSTEST_I_ADDR
+      18167
     );
   }
 

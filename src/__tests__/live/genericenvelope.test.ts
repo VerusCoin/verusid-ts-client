@@ -26,8 +26,7 @@ describe('Creates and verifies identity update envelopes', () => {
       },
       "UrEJQMk9PD4Fo9i8FNb1ZSFRrC9TrD4j6CGbFvbFHVH83bStroHH",
       TEST_ID,
-      18167,
-      VERUSTEST_I_ADDR
+      18167
     );
 
     const verifImmediate = await VerusId.verifyGenericRequest(
@@ -62,8 +61,7 @@ describe('Creates and verifies identity update envelopes', () => {
       },
       "UrEJQMk9PD4Fo9i8FNb1ZSFRrC9TrD4j6CGbFvbFHVH83bStroHH",
       TEST_ID,
-      18167,
-      VERUSTEST_I_ADDR
+      18167
     );
 
     const verifImmediate = await VerusId.verifyGenericResponse(

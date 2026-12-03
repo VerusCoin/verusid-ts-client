@@ -29,10 +29,16 @@ import {
   GenericRequestInterface,
   GenericResponse,
   GenericResponseInterface,
+  DataDescriptor,
+  DataDescriptorKey,
+  DataDescriptorOrdinalVDXFObject,
+  VDXFDataDescriptor,
   VERUSPAY_VERSION_3,
   VERUSPAY_VERSION_4,
   OrdinalVDXFObject,
   AuthenticationRequestOrdinalVDXFObject,
+  AppAuthorizationIdentity,
+  UnsupportedDelegatorProfileError,
   IdentityUpdateRequestOrdinalVDXFObject,
   VerusPayInvoiceDetailsOrdinalVDXFObject,
   ProvisionIdentityDetailsOrdinalVDXFObject,
@@ -56,6 +62,9 @@ import {
   TxDestination,
   UnknownID,
   decodeDestination,
+  DEFAULT_VERUS_CHAINID,
+  DEFAULT_VERUS_CHAINNAME,
+  EHashTypes,
   KeyID,
   IdentityID,
   DEST_ID,
@@ -75,8 +84,9 @@ import {
   TransactionBuilder
 } from "@bitgo/utxo-lib";
 import { BlockInfo } from "verus-typescript-primitives/dist/block/BlockInfo";
+import { VDXF_OBJECT_DEFAULT_VERSION, X_ADDR_VERSION } from "verus-typescript-primitives/dist/constants/vdxf";
 import BigNumber from "bignumber.js"
-import { BN } from "bn.js";
+import BN from "bn.js";
 import { GenericEnvelope } from "verus-typescript-primitives/dist/vdxf/classes/envelope/GenericEnvelope";
 import { APIAuthData, RPCRequestOverride } from "verusd-rpc-ts-client/lib/VerusdRpcInterface";
 import {
@@ -98,16 +108,18 @@ import {
 } from "./identity/registrationSigning";
 import { verifyIdentityRegistrationFunding } from "./identity/registrationFundingVerification";
 import { RegistrationError } from "./identity/registrationPolicy";
+import { paymentOutput } from "./identity/registrationTransaction";
 import { IdentityLockContext } from "./identity/identityLocks";
-import { IdentityUpdateFundingApproval, createIdentityUpdateFundingApproval, defaultIdentityUpdateFeeCap, identityUpdateFeeCap, verifyIdentityUpdateFunding, verifyIdentityDefinitionOutput } from "./identity/updateFundingVerification";
-import { transaction as fundingTransaction, validAddress } from "./identity/fundingPrimitives";
+import { AnyIdentityUpdateFundingApproval, IdentityUpdateFundingApproval, IdentityUpdatesFundingApproval, createIdentityUpdateFundingApproval, defaultIdentityUpdateFeeCap, identityUpdateFeeCap, verifyIdentityUpdateFunding, verifyIdentityDefinitionOutput } from "./identity/updateFundingVerification";
+import { amount as fundingAmount, nativeAmount, transaction as fundingTransaction, validAddress } from "./identity/fundingPrimitives";
 import { assertUnverifiedPrevoutsAllowed, verifyTransparentTransaction } from "./identity/fundingVerification";
 import { IdentityUpdateDataDecryptor, verifyIdentityUpdateData } from "./identity/updateDataVerification";
 import { LocalIdentityUploadCrypto, buildLocalIdentityUpdateData, captureLocalIdentityUploadCrypto, validateLocalIdentityUploadRequest } from "./identity/localUpdateData";
 import { applyLocalIdentityUpdate, LocalIdentityUpdateResult, validateSupportedIdentityUpdateState } from "./identity/localIdentityUpdate";
 import { validateFullIdentityUpdate } from "./identity/fullIdentityUpdateValidation";
-import { MAX_IDENTITY_UPDATE_EXPIRY_DELTA, MIN_IDENTITY_UPDATE_EXPIRY_DELTA, validateIdentityUpdateTransactionSize } from "./identity/updateLimits";
-import { snapshotUpdateRequestValue } from "./identity/requestSnapshot";
+import { MAX_IDENTITY_UPDATE_EXPIRY_DELTA, MIN_IDENTITY_UPDATE_COUNT, MIN_IDENTITY_UPDATE_EXPIRY_DELTA, validateIdentityUpdateTransactionSize } from "./identity/updateLimits";
+import { snapshotRequestValue } from "./utils/requestSnapshot";
+import { AuthorizationReadScope, createAuthorizationReadScope } from "./authorization/readScope";
 import {
   dropEmptyIdentityContent,
   validateIdentityDefinition,
@@ -115,18 +127,49 @@ import {
   validateIdentityVersion,
   validatePartialIdentityDefinition
 } from "./identity/identityValidation";
+import {
+  AppAuthorizationResponseUser,
+  hasAppAuthorizationRequest,
+  validateAppAuthorizationEnvelope,
+  validateAppAuthorizationRequest,
+  validateAppAuthorizationResponse,
+} from "./authorization/handshake";
+import { resolveAppAuthorizationIdentities } from "./authorization/identities";
+import {
+  inspectAuthorizationSigners,
+  verifyAppDelegatorState,
+} from "./authorization/authority";
+import {
+  getIdentityPrimaryKeyIDs,
+  loadIdentityRevision,
+} from "./identity/identityAuthority";
+import { recoverIdentitySignatureSigners } from "./identity/signatures";
+import {
+  DelegatedAppAuthorizationOptions,
+  verifyDelegatedAppAuthorization,
+} from "./authorization/grants";
+import { assertAppDelegatorProfileSupportedV1 } from "./authorization/profile";
+import { validateAuthenticationExpiry } from "./requests/validation";
+import { SECONDS_PER_HOUR } from "./constants/time";
 
 const { createUnfundedIdentityUpdate, validateFundedCurrencyTransfer, completeFundedIdentityUpdate } = smarttxs;
 
-const VRSC_I_ADDRESS = "i5w5MuNik5NtLcYmNzcvaoixooEebB6MGV"
 const ID_SIG_VERSION = 2
-const ID_SIG_TYPE = 5
-const LOGIN_CONSENT_SIG_TIME_DIFF_THRESHOLD = 3600
-const BN_TYPE_REF = new BN(0, 10);
-type BNValue = typeof BN_TYPE_REF;
+const IDENTITY_SIGNATURE_TIME_TOLERANCE_SECONDS = SECONDS_PER_HOUR;
 const RESERVE_TRANSFER_DEFAULT_PER_STEP_FEE = new BN(10000, 10);
 const RESERVE_TRANSFER_DESTINATION_BYTE_DIVISOR = 128;
-const VDXF_TAG_ADDRESS_VERSION = 137;
+
+/** Select a trusted client when the signed request places the delegator on another system. */
+export type AuthorizationSystemResolver = (systemID: string) => VerusIdInterface | Promise<VerusIdInterface>;
+
+export interface VerifyDelegatedGenericRequestOptions
+  extends Omit<DelegatedAppAuthorizationOptions, "delegate" | "appID" | "delegatorSystemID" | "verifyAuthority" | "verifyDelegatorProfile"> {
+  resolveSystem?: AuthorizationSystemResolver;
+  /** Required for request types without a signed authentication expiry. */
+  verifyFreshness?: (request: GenericRequest) => Promise<boolean>;
+  /** Trusted signing-block time, if already fetched from this RPC endpoint. */
+  sigBlockTime?: number;
+}
 
 export type CurrencyTransferOutput = {
   currencies: {
@@ -184,6 +227,45 @@ export type IdentityUpdateTransactionResult = {
   deltas: Map<string, BigNumber>;
   fundingApproval?: IdentityUpdateFundingApproval;
 }
+
+export type IdentityUpdateBatchEntry = {
+  /** Build final state from the identity decoded from rawIdentityTransaction. */
+  identity: Identity | IdentityUpdateRequestDetails;
+  rawIdentityTransaction: string;
+  identityTransactionHeight: number;
+};
+
+export type IdentityUpdatesTransactionOptions = Pick<
+  IdentityUpdateCurrencyTransferOptions,
+  | "chainIAddr"
+  | "maxFee"
+  | "fundRawTransactionResult"
+  | "currentHeight"
+  | "parseVdxfObjects"
+  | "isTestnet"
+> & {
+  currencyTransferOutputs?: CurrencyTransferOutput[];
+  /**
+   * Spend every ordinary native input, paying native transfers and returning
+   * the remainder as change.
+   */
+  useAllFundingInputs?: boolean;
+  /**
+   * Exact atomic fee for local all-input funding. If omitted, the existing
+   * size-aware default allowance is deliberately selected as the fee. This is
+   * local fee policy, not an RPC quote; maxFee remains only an upper bound.
+   */
+  nativeFee?: string;
+};
+
+export type IdentityUpdatesTransactionResult = {
+  hex: string;
+  utxos: AddressUtxos;
+  /** Actual output indexes in the funded transaction, including any change. */
+  identities: Array<{ identity: Identity; vout: number }>;
+  deltas: Map<string, BigNumber>;
+  fundingApproval: IdentityUpdatesFundingApproval;
+};
 
 type PreparedIdentityUpdateTransaction = {
   height: number;
@@ -278,7 +360,7 @@ class VerusIdInterface {
   }
 
   /** Validate funding, approved intent, and complete signatures on every send, including retries. */
-  async sendIdentityRegistrationTransaction(prepared: PreparedIdentityRegistrationTransaction, signedHex: string, expectedChangeAddress = prepared.changeAddress) {
+  async sendIdentityRegistrationTransaction(prepared: PreparedIdentityRegistrationTransaction, signedHex: string, expectedChangeAddress = prepared.changeAddress): ReturnType<VerusdRpcInterface["sendRawTransaction"]> {
     validatePreparedIdentityRegistrationTransaction(prepared, signedHex, expectedChangeAddress);
     const checked = inspectIdentityRegistrationSignatures({
       txHex: signedHex,
@@ -308,8 +390,8 @@ class VerusIdInterface {
   }
 
   async getChainId() {
-    if (this.interface.chain === "VRSC" || this.interface.chain === VRSC_I_ADDRESS) {
-      return VRSC_I_ADDRESS;
+    if (this.interface.chain === DEFAULT_VERUS_CHAINNAME || this.interface.chain === DEFAULT_VERUS_CHAINID) {
+      return DEFAULT_VERUS_CHAINID;
     } else {
       // An explicitly configured i-address must not be replaced by an RPC response.
       try {
@@ -404,7 +486,7 @@ class VerusIdInterface {
     const sig = new IdentitySignature(
       networks.verus,
       ID_SIG_VERSION,
-      ID_SIG_TYPE,
+      EHashTypes.HASH_SHA256,
       height,
       null,
       chainId,
@@ -429,10 +511,9 @@ class VerusIdInterface {
   ) {
     return this.verifyHashOrMessage(
       iAddrOrIdentity,
-      base64Sig,
+      await this.readIdentitySignature(iAddrOrIdentity, base64Sig, chainIAddr),
       message,
-      getIdentityResult,
-      chainIAddr
+      getIdentityResult
     );
   }
 
@@ -445,40 +526,39 @@ class VerusIdInterface {
   ) {
     return this.verifyHashOrMessage(
       iAddrOrIdentity,
-      base64Sig,
+      await this.readIdentitySignature(iAddrOrIdentity, base64Sig, chainIAddr),
       hash,
-      getIdentityResult,
-      chainIAddr
+      getIdentityResult
     );
+  }
+
+  /** Resolve names once and parse the same compact signature for every verifier. */
+  private async readIdentitySignature(iAddrOrIdentity: string, base64Sig: string, chainIAddr?: string) {
+    let identityAddress = iAddrOrIdentity;
+
+    try {
+      address.fromBase58Check(identityAddress);
+    } catch {
+      const response = await this.interface.getIdentity(iAddrOrIdentity);
+      if (response.error) throw new Error(response.error.message);
+
+      identityAddress = response.result!.identity.identityaddress!;
+    }
+
+    const chainID = chainIAddr ?? await this.getChainId();
+    const signature = new IdentitySignature(networks.verus);
+    signature.fromBuffer(Buffer.from(base64Sig, "base64"), 0, chainID, identityAddress);
+
+    return signature;
   }
 
   private async verifyHashOrMessage(
     iAddrOrIdentity: string,
-    base64Sig: string,
+    sig: typeof IdentitySignature,
     hashOrMessage: Buffer | string,
-    getIdentityResult?: GetIdentityResponse["result"],
-    chainIAddr?: string
+    getIdentityResult?: GetIdentityResponse["result"]
   ) {
-    let iAddress;
     let identityAtHeight;
-    let chainId;
-
-    try {
-      address.fromBase58Check(iAddrOrIdentity);
-      iAddress = iAddrOrIdentity;
-    } catch (e) {
-      const _idres = await this.interface.getIdentity(iAddrOrIdentity);
-      if (_idres.error) throw new Error(_idres.error.message);
-      const identity = _idres.result!;
-      iAddress = identity.identity.identityaddress!;
-    }
-
-    const sig = new IdentitySignature(networks.verus);
-
-    if (chainIAddr != null) chainId = chainIAddr;
-    else chainId = await this.getChainId();
-
-    sig.fromBuffer(Buffer.from(base64Sig, "base64"), 0, chainId, iAddress);
 
     if (getIdentityResult != null) {
       identityAtHeight = getIdentityResult;
@@ -495,33 +575,27 @@ class VerusIdInterface {
       return false;
     }
 
-    const primaryAddresses = identityAtHeight.identity.primaryaddresses;
-    const minsigs = identityAtHeight.identity.minimumsignatures;
-    let sigs = 0;
-    let signedBy: { [key: string]: boolean } = {};
+    try {
+      const minimumSignatures = identityAtHeight.identity.minimumsignatures;
+      const primaryKeys = getIdentityPrimaryKeyIDs(
+        identityAtHeight.identity.primaryaddresses, minimumSignatures
+      );
+      const digest = Buffer.isBuffer(hashOrMessage) ? hashOrMessage : sig.hashMessage(hashOrMessage);
+      const signers = recoverIdentitySignatureSigners(digest, sig.signatures);
 
-    for (let j = 0; j < primaryAddresses.length; j++) {
-      const signingAddress = primaryAddresses[j];
-      if (signedBy[signingAddress]) continue;
-
-      const sigRes = Buffer.isBuffer(hashOrMessage)
-        ? sig.verifyHashOffline(hashOrMessage, signingAddress)
-        : sig.verifyMessageOffline(hashOrMessage, signingAddress);
-
-      if (sigRes.some((x: boolean) => x === true)) {
-        signedBy[signingAddress] = true;
-      }
-    }
-
-    for (const key of Object.keys(signedBy)) {
-      if (signedBy[key]) {
-        sigs += 1;
+      // Preserve Core's ordinary key-ID counting, including distinct compressed
+      // and uncompressed addresses. Repeated signatures still count only once.
+      const signedKeys = new Set<string>();
+      for (const signer of signers) {
+        for (const keyID of signer.keyIDs) {
+          if (primaryKeys.has(keyID)) signedKeys.add(keyID);
+        }
       }
 
-      if (sigs == minsigs) return true;
+      return signedKeys.size >= minimumSignatures;
+    } catch {
+      return false;
     }
-
-    return false;
   }
 
   async getSignatureInfo(
@@ -533,25 +607,7 @@ class VerusIdInterface {
     hashtype: number;
     height: number;
   }> {
-    let iAddress;
-    let chainId;
-
-    try {
-      address.fromBase58Check(iAddrOrIdentity);
-      iAddress = iAddrOrIdentity;
-    } catch (e) {
-      const _idres = await this.interface.getIdentity(iAddrOrIdentity);
-      if (_idres.error) throw new Error(_idres.error.message);
-      const identity = _idres.result!;
-      iAddress = identity.identity.identityaddress!;
-    }
-
-    if (chainIAddr != null) chainId = chainIAddr;
-    else chainId = await this.getChainId();
-
-    const sig = new IdentitySignature(networks.verus);
-
-    sig.fromBuffer(Buffer.from(base64Sig, "base64"), 0, chainId, iAddress);
+    const sig = await this.readIdentitySignature(iAddrOrIdentity, base64Sig, chainIAddr);
 
     return {
       version: sig.version,
@@ -633,37 +689,19 @@ class VerusIdInterface {
     chainIAddr?: string,
     sigBlockTime?: number
   ): Promise<boolean> {
-    const sigInfo = await this.getSignatureInfo(
+    const signature = await this.readIdentitySignature(
       request.signing_id,
       request.signature!.signature,
       chainIAddr
     );
 
-    let blocktime;
+    if (!await this.verifySignatureCreationTime(request.challenge.created_at, signature.blockHeight, sigBlockTime)) return false;
 
-    if (sigBlockTime) blocktime = sigBlockTime;
-    else {
-      const _blockres = await this.interface.getBlock(sigInfo.height.toString());
-      if (_blockres.error) throw new Error(_blockres.error.message);
-
-      blocktime = (_blockres.result as BlockInfo).time;
-    }
-
-    if (
-      BigNumber(blocktime)
-        .minus(request.challenge.created_at)
-        .abs()
-        .isGreaterThan(LOGIN_CONSENT_SIG_TIME_DIFF_THRESHOLD)
-    ) {
-      return false
-    }
-
-    return this.verifyHash(
+    return this.verifyHashOrMessage(
       request.signing_id,
-      request.signature!.signature,
-      request.getChallengeHash(sigInfo.height),
-      getIdentityResult,
-      chainIAddr
+      signature,
+      request.getChallengeHash(signature.blockHeight),
+      getIdentityResult
     );
   }
 
@@ -1063,7 +1101,7 @@ class VerusIdInterface {
     const sig = new IdentitySignature(
       networks.verus,
       ID_SIG_VERSION,
-      ID_SIG_TYPE,
+      EHashTypes.HASH_SHA256,
       null,
       [Buffer.from(request.signature!.signature, "base64")]
     );
@@ -1151,7 +1189,7 @@ class VerusIdInterface {
     }
   }
 
-  private static getSatoshis(value: string | number, label: string): BNValue {
+  private static getSatoshis(value: string | number, label: string): BN {
     const satoshis = BigNumber(value);
 
     if (!satoshis.isFinite() || satoshis.isNegative() || !satoshis.isInteger()) {
@@ -1161,8 +1199,8 @@ class VerusIdInterface {
     return new BN(satoshis.toFixed(0), 10);
   }
 
-  private static getCurrencyValueMap(output: CurrencyTransferOutput): Map<string, BNValue> {
-    const valueMap = new Map<string, BNValue>();
+  private static getCurrencyValueMap(output: CurrencyTransferOutput): Map<string, BN> {
+    const valueMap = new Map<string, BN>();
 
     for (const currency of Object.keys(output.currencies || {})) {
       valueMap.set(currency, VerusIdInterface.getSatoshis(output.currencies[currency], "Currency transfer output currency value for " + currency));
@@ -1194,7 +1232,7 @@ class VerusIdInterface {
     } else throw new Error("Unsupported transfer destination type.");
   }
 
-  private static getTokenOutputVersion(valueMap: Map<string, BNValue>): BNValue {
+  private static getTokenOutputVersion(valueMap: Map<string, BN>): BN {
     const version = new BN(1, 10);
 
     return valueMap.size > 1 ? version.xor(TOKEN_OUTPUT_VERSION_MULTIVALUE) : version;
@@ -1202,17 +1240,6 @@ class VerusIdInterface {
 
   private static createSmartTransactionOutputScript(master: OptCCParams, params: OptCCParams): Buffer {
     return new SmartTransactionScript(master, params).toBuffer();
-  }
-
-  private static cloneTransferDestination(destination: TransferDestination): TransferDestination {
-    return new TransferDestination({
-      type: destination.type,
-      destinationBytes: Buffer.from(destination.destinationBytes),
-      gatewayID: destination.gatewayID,
-      gatewayCode: destination.gatewayCode,
-      fees: destination.fees,
-      auxDests: (destination.auxDests || []).map(auxDest => VerusIdInterface.cloneTransferDestination(auxDest))
-    });
   }
 
   private static usesRefundDestination(output: CurrencyTransferOutput): boolean {
@@ -1227,13 +1254,13 @@ class VerusIdInterface {
   }
 
   private static getReserveTransferDestination(output: CurrencyTransferOutput): TransferDestination {
-    const destination = VerusIdInterface.cloneTransferDestination(output.address);
+    const destination = snapshotRequestValue(output.address);
 
     if (output.refundto != null && VerusIdInterface.usesRefundDestination(output)) {
       destination.type = destination.type.or(FLAG_DEST_AUX);
       destination.auxDests = [
         ...(destination.auxDests || []),
-        VerusIdInterface.cloneTransferDestination(output.refundto)
+        snapshotRequestValue(output.refundto)
       ];
     }
 
@@ -1300,7 +1327,7 @@ class VerusIdInterface {
     }
   }
 
-  private static getReserveTransferFlags(output: CurrencyTransferOutput, currencies: string[]): BNValue {
+  private static getReserveTransferFlags(output: CurrencyTransferOutput, currencies: string[]): BN {
     let flags = new BN(1, 10);
     const isConversion = output.convertto != null && (currencies.length !== 1 || output.convertto !== currencies[0]);
 
@@ -1316,7 +1343,7 @@ class VerusIdInterface {
     return flags;
   }
 
-  private static calculateReserveTransferFee(destination: TransferDestination, flags: BNValue): BNValue {
+  private static calculateReserveTransferFee(destination: TransferDestination, flags: BN): BN {
     if (flags.and(RESERVE_TRANSFER_FEE_OUTPUT).gt(new BN(0, 10))) return new BN(0, 10);
 
     const baseFee = RESERVE_TRANSFER_DEFAULT_PER_STEP_FEE.shln(1);
@@ -1325,7 +1352,7 @@ class VerusIdInterface {
     return baseFee.add(baseFee.mul(new BN(destinationSizeSteps, 10)));
   }
 
-  private static getReserveTransferFeeSatoshis(output: CurrencyTransferOutput, flags: BNValue): BNValue {
+  private static getReserveTransferFeeSatoshis(output: CurrencyTransferOutput, flags: BN): BN {
     return output.feesatoshis != null ?
       VerusIdInterface.getSatoshis(output.feesatoshis, "Reserve transfer fee") :
       VerusIdInterface.calculateReserveTransferFee(output.address, flags);
@@ -1341,7 +1368,7 @@ class VerusIdInterface {
     return destination.isGateway() && destination.gatewayID != null;
   }
 
-  private static getGatewayLegFees(destination: TransferDestination): BNValue {
+  private static getGatewayLegFees(destination: TransferDestination): BN {
     return VerusIdInterface.hasGatewayLeg(destination) ?
       VerusIdInterface.getSatoshis(destination.fees ? destination.fees.toString() : 0, "Reserve transfer gateway fee") :
       new BN(0, 10);
@@ -1360,7 +1387,7 @@ class VerusIdInterface {
 
     for (const output of currencyTransferOutputs) {
       const tagDestination = output.vdxftag == null ? undefined : new TxDestination(
-        new UnknownID(decodeDestination(output.vdxftag, VDXF_TAG_ADDRESS_VERSION)),
+        new UnknownID(decodeDestination(output.vdxftag, X_ADDR_VERSION)),
         TxDestination.TYPE_INDEX
       );
       if (output.address == null) throw new Error("Must specify address for all outputs");
@@ -1847,7 +1874,7 @@ class VerusIdInterface {
     chainIAddr?: string
   ): Promise<PreparedIdentityUpdateTransaction> {
     // Detach caller-owned state before invoking RPC or wallet callbacks.
-    identity = snapshotUpdateRequestValue(identity);
+    identity = snapshotRequestValue(identity);
     localUploadCrypto = captureLocalIdentityUploadCrypto(localUploadCrypto);
     decryptData = decryptData || localUploadCrypto?.decryptData;
 
@@ -2073,7 +2100,7 @@ class VerusIdInterface {
         unfundedTxHex = updateIdentityTransactionHex;
       } else {
         const constructedIdentity =
-          snapshotUpdateRequestValue(expectedIdentity);
+          snapshotRequestValue(expectedIdentity);
         const evidence = identity.containsSignData()
           ? await buildLocalIdentityUpdateData({
               request: identity,
@@ -2119,7 +2146,7 @@ class VerusIdInterface {
 
       // Remove upload entries from this comparison copy so ordinary fields can
       // be checked separately. Verify uploads against the original request below.
-      const ordinary = snapshotUpdateRequestValue(identityOnOutput);
+      const ordinary = snapshotRequestValue(identityOnOutput);
 
       if (identity.containsSignData()) {
         for (const [key] of identity.signDataMap!.entries()) {
@@ -2233,8 +2260,8 @@ class VerusIdInterface {
   ): Promise<IdentityUpdateTransactionResult> {
     assertUnverifiedPrevoutsAllowed(allowUnverifiedPrevouts);
     if (maxFee !== undefined) identityUpdateFeeCap(maxFee);
-    const utxos = utxoList == null ? undefined : snapshotUpdateRequestValue(getUtxos(utxoList));
-    fundRawTransactionResult = snapshotUpdateRequestValue(fundRawTransactionResult);
+    const utxos = utxoList == null ? undefined : snapshotRequestValue(getUtxos(utxoList));
+    fundRawTransactionResult = snapshotRequestValue(fundRawTransactionResult);
     const preparedIdentityUpdate = await this.prepareIdentityUpdateTransaction(
       identity,
       rawIdentityTransaction,
@@ -2334,6 +2361,348 @@ class VerusIdInterface {
     }
   }
 
+  /**
+   * Update existing identities atomically, with one verified funding plan.
+   * Inline content is supported; uploads need separately rebased evidence links.
+   * Signing and live authority/UTXO checks remain the caller's responsibility.
+   */
+  async createUpdateIdentitiesTransaction(
+    updates: IdentityUpdateBatchEntry[],
+    changeAddress: string,
+    utxoList: GetAddressUtxosResponse["result"],
+    options: IdentityUpdatesTransactionOptions = {}
+  ): Promise<IdentityUpdatesTransactionResult> {
+    // Capture every requested edit before any RPC or funding callback can run.
+    updates = snapshotRequestValue(updates);
+    options = snapshotRequestValue(options);
+    const utxos = snapshotRequestValue(getUtxos(utxoList));
+    if (!Array.isArray(updates) || updates.length < MIN_IDENTITY_UPDATE_COUNT) {
+      throw new Error(
+        "An atomic identity update requires at least one existing identity."
+      );
+    }
+    validAddress(changeAddress);
+    if (options.maxFee !== undefined) identityUpdateFeeCap(options.maxFee);
+    const supportedOptions = new Set([
+      "chainIAddr",
+      "maxFee",
+      "fundRawTransactionResult",
+      "currentHeight",
+      "parseVdxfObjects",
+      "isTestnet",
+      "currencyTransferOutputs",
+      "useAllFundingInputs",
+      "nativeFee",
+    ]);
+    if (Object.keys(options).some((key) => !supportedOptions.has(key))) {
+      throw new Error(
+        "Unsupported atomic identity update option; uploads and external templates are not supported."
+      );
+    }
+    if (
+      options.useAllFundingInputs !== undefined &&
+      typeof options.useAllFundingInputs !== "boolean"
+    ) {
+      throw new Error("Invalid all-input funding option.");
+    }
+    if (options.nativeFee !== undefined && !options.useAllFundingInputs) {
+      throw new Error("An exact native fee requires local all-input funding.");
+    }
+    if (options.useAllFundingInputs && options.fundRawTransactionResult != null) {
+      throw new Error(
+        "Local all-input funding cannot use an external funding result."
+      );
+    }
+    for (const update of updates) {
+      if (
+        !update ||
+        !Number.isSafeInteger(update.identityTransactionHeight) ||
+        update.identityTransactionHeight < 1
+      ) {
+        throw new Error(
+          "Atomic updates require confirmed existing identity definitions."
+        );
+      }
+      if (
+        update.identity instanceof IdentityUpdateRequestDetails &&
+        (update.identity.containsSignData() ||
+          update.identity.signDataMap?.size)
+      ) {
+        throw new Error(
+          "Atomic identity updates currently support inline content only."
+        );
+      }
+    }
+
+    const prepared: PreparedIdentityUpdateTransaction[] = [];
+    const identityAddresses = new Set<string>();
+    const identityOutpoints = new Set<string>();
+    for (const update of updates) {
+      const first = prepared[0];
+      const next = await this.prepareIdentityUpdateTransaction(
+        update.identity,
+        update.rawIdentityTransaction,
+        first?.height ?? options.currentHeight,
+        undefined,
+        options.parseVdxfObjects ?? true,
+        options.isTestnet ?? false,
+        undefined,
+        undefined,
+        first?.chainId ?? options.chainIAddr
+      );
+      if (
+        (first && next.expiryHeight !== first.expiryHeight) ||
+        update.identityTransactionHeight > next.height
+      ) {
+        throw new Error(
+          "Atomic identity updates require one current height and expiry."
+        );
+      }
+      if (next.identityOnOutput.systemId.toAddress() !== next.chainId) {
+        throw new Error(
+          "Atomic identity updates must belong to the configured system."
+        );
+      }
+      const outpoint = `${next.identityTransaction.getId()}:${next.vout}`;
+      if (
+        identityAddresses.has(next.identityAddress) ||
+        identityOutpoints.has(outpoint)
+      ) {
+        throw new Error(
+          "Duplicate identity or definition outpoint in atomic update."
+        );
+      }
+      identityAddresses.add(next.identityAddress);
+      identityOutpoints.add(outpoint);
+      prepared.push(next);
+    }
+
+    const { chainId, height, expiryHeight } = prepared[0];
+    let unfundedTxHex = prepared[0].unfundedTxHex;
+    for (const next of prepared.slice(1)) {
+      unfundedTxHex = VerusIdInterface.combineUnfundedTransactions(
+        unfundedTxHex,
+        next.unfundedTxHex
+      );
+    }
+    const transfers = options.currencyTransferOutputs ?? [];
+    if (options.useAllFundingInputs) {
+      for (const output of transfers) {
+        const values = VerusIdInterface.getCurrencyValueMap(output);
+        if (
+          VerusIdInterface.isReserveTransferOutput(output) ||
+          values.size !== 1 ||
+          !values.has(chainId) ||
+          !(output.address?.type.eq(DEST_PKH) || output.address?.type.eq(DEST_ID))
+        ) {
+          throw new Error(
+            "Local all-input funding supports ordinary native transfers only."
+          );
+        }
+      }
+    }
+    if (transfers.length) {
+      unfundedTxHex = VerusIdInterface.combineUnfundedTransactions(
+        unfundedTxHex,
+        VerusIdInterface.createUnfundedCurrencyTransferTransaction(
+          chainId,
+          transfers,
+          expiryHeight
+        )
+      );
+    }
+    validateIdentityUpdateTransactionSize(unfundedTxHex);
+    const explicitFees =
+      VerusIdInterface.getExpectedFeesFromCurrencyTransferOutputs(
+        transfers,
+        chainId
+      );
+    const defaultFee = defaultIdentityUpdateFeeCap(
+      unfundedTxHex,
+      (explicitFees.get(chainId) || new BigNumber(0)).toFixed(0)
+    );
+    const feeLimit = options.maxFee ?? defaultFee;
+
+    // Identities authorize their own transitions and never contribute a balance.
+    // Only the ordinary funding inputs are passed to the funding provider.
+    if (
+      utxos.some((input) =>
+        identityOutpoints.has(`${input.txid}:${input.outputIndex}`)
+      )
+    ) {
+      throw new Error(
+        "Identity definition inputs cannot also be funding candidates."
+      );
+    }
+    let fundedTxHex = options.fundRawTransactionResult?.hex;
+    let localFundingInputs: AddressUtxos | undefined;
+    if (options.useAllFundingInputs) {
+      if (!utxos.length)
+        throw new Error(
+          "Local all-input funding requires native funding inputs."
+        );
+      const local = fundingTransaction(unfundedTxHex);
+      for (const input of utxos) {
+        local.addInput(
+          Buffer.from(input.txid, "hex").reverse(),
+          input.outputIndex
+        );
+      }
+      // Resolve every amount and script from its real previous transaction.
+      // Never sweep a reported balance or use the caller's cap as the fee.
+      localFundingInputs = await this.getVerifiedFundingUtxosFromTransaction(
+        local.toHex(),
+        utxos,
+        false
+      );
+      let total = new BigNumber(0);
+      for (const input of localFundingInputs) {
+        const keyAddress = KeyID.fromAddress(input.address).toAddress();
+        if (
+          !Buffer.from(input.script, "hex").equals(
+            address.toOutputScript(keyAddress, networks.verus)
+          )
+        ) {
+          throw new Error(
+            "Local all-input funding requires ordinary native address outputs; reserve inputs are unsupported."
+          );
+        }
+        total = total.plus(nativeAmount(input.satoshis));
+      }
+      nativeAmount(total.toNumber());
+      const selectedFee =
+        options.nativeFee === undefined
+          ? fundingAmount(identityUpdateFeeCap(defaultFee))
+          : fundingAmount(options.nativeFee);
+      if (selectedFee.gt(fundingAmount(identityUpdateFeeCap(feeLimit)))) {
+        throw new Error(
+          "Locally selected native fee exceeds the approved cap."
+        );
+      }
+      // Planned identity outputs carry no balance. Native payments, including
+      // an owner's future fee reserve, are paid before sweeping the remainder.
+      const payments = local.outs.reduce(
+        (sum: BigNumber, output: { value: number }) =>
+          sum.plus(nativeAmount(output.value)),
+        new BigNumber(0)
+      );
+      const change = total.minus(payments).minus(selectedFee);
+      if (change.isNegative())
+        throw new Error(
+          "Insufficient native balance for payments and the selected fee."
+        );
+      if (change.gt(0)) {
+        // Reuse the canonical payment builder so change can belong to an
+        // identity as well as a transparent key, without changing its policy.
+        const output = paymentOutput(
+          changeAddress,
+          { [chainId]: change.toFixed(0) },
+          chainId,
+          "change"
+        );
+        local.outs.push({
+          value: nativeAmount(Number(output.value)).toNumber(),
+          script: Buffer.from(output.scriptHex, "hex"),
+        });
+      }
+      fundedTxHex = local.toHex();
+    } else if (fundedTxHex === undefined) {
+      const funded = await this.interface.fundRawTransaction(
+        unfundedTxHex,
+        utxos.map((input) => ({
+          txid: input.txid,
+          voutnum: input.outputIndex,
+        })),
+        changeAddress
+      );
+      if (funded.error) throw new Error("Couldn't fund raw transaction");
+      fundedTxHex = funded.result.hex;
+    }
+    if (typeof fundedTxHex !== "string")
+      throw new Error("Missing funded transaction bytes.");
+    validateIdentityUpdateTransactionSize(fundedTxHex);
+    const verifiedInputs =
+      localFundingInputs ??
+      (await this.getVerifiedFundingUtxosFromTransaction(
+        fundedTxHex,
+        utxos,
+        false
+      ));
+    const validation: FundedCurrencyValidation = validateFundedCurrencyTransfer(
+      chainId,
+      fundedTxHex,
+      unfundedTxHex,
+      changeAddress,
+      networks.verus,
+      verifiedInputs
+    );
+    if (!validation.valid) throw new Error(validation.message);
+    VerusIdInterface.validateCurrencyTransferSent(
+      validation,
+      VerusIdInterface.getExpectedSentFromCurrencyTransferOutputs(transfers)
+    );
+    VerusIdInterface.validateFees(validation, explicitFees, chainId, feeLimit);
+    const deltas: Map<string, BigNumber> = new Map();
+    VerusIdInterface.addValidationFeesToDeltas(validation, deltas);
+    VerusIdInterface.addValidationSentToDeltas(validation, deltas);
+
+    let completedTxHex = fundedTxHex;
+    for (const [index, next] of prepared.entries()) {
+      // Reuse the checked single-input append operation for every definition.
+      completedTxHex = VerusIdInterface.completeIdentityUpdateTransaction(
+        completedTxHex,
+        verifiedInputs,
+        next.identityTransaction,
+        next.vout
+      );
+      verifiedInputs.push(
+        VerusIdInterface.getIdentityDefinitionUtxo(
+          next.identityAddress,
+          next.identityTransaction,
+          next.vout,
+          updates[index].identityTransactionHeight
+        )
+      );
+    }
+    const fundingApproval = createIdentityUpdateFundingApproval(
+      {
+        txHex: completedTxHex,
+        unfundedTxHex,
+        systemId: chainId,
+        changeAddress,
+        nativeFee: validation.fees?.[chainId] || "0",
+        fees: { ...validation.fees },
+        explicitFees: Object.fromEntries(
+          [...explicitFees].map(([id, value]) => [id, value.toFixed(0)])
+        ),
+        maxFee: identityUpdateFeeCap(feeLimit),
+        identities: prepared.map((next) => ({
+          txid: next.identityTransaction.getId(),
+          outputIndex: next.vout,
+          identityAddress: next.identityAddress,
+        })),
+      },
+      verifiedInputs,
+      false,
+      { chainId, nextBlockHeight: height + 1 }
+    );
+
+    const completed = fundingTransaction(completedTxHex);
+    return {
+      hex: completedTxHex,
+      utxos: verifiedInputs,
+      deltas,
+      fundingApproval,
+      identities: prepared.map((next) =>
+        VerusIdInterface.getIdentityFromIdTx(
+          completed,
+          next.identityAddress,
+          options.parseVdxfObjects ?? true
+        )
+      ),
+    };
+  }
+
   async createUpdateIdentityWithCurrencyTransferTransaction(
     identity: Identity | IdentityUpdateRequestDetails,
     changeAddress: string,
@@ -2344,11 +2713,11 @@ class VerusIdInterface {
     options: IdentityUpdateCurrencyTransferOptions = {}
   ): Promise<IdentityUpdateTransactionResult> {
     const localUploadCrypto = captureLocalIdentityUploadCrypto(options.localUploadCrypto);
-    options = { ...snapshotUpdateRequestValue({ ...options, localUploadCrypto: undefined }), localUploadCrypto };
-    currencyTransferOutputs = snapshotUpdateRequestValue(currencyTransferOutputs);
+    options = { ...snapshotRequestValue({ ...options, localUploadCrypto: undefined }), localUploadCrypto };
+    currencyTransferOutputs = snapshotRequestValue(currencyTransferOutputs);
     assertUnverifiedPrevoutsAllowed(options.allowUnverifiedPrevouts ?? false);
     if (options.maxFee !== undefined) identityUpdateFeeCap(options.maxFee);
-    const utxos = snapshotUpdateRequestValue(getUtxos(utxoList));
+    const utxos = snapshotRequestValue(getUtxos(utxoList));
     if (!currencyTransferOutputs.length) throw new Error("Must provide at least one explicit currency transfer output.");
 
     // Retain the caller's approved ownership policy before any RPC await. A
@@ -2507,7 +2876,7 @@ class VerusIdInterface {
     allowUnverifiedPrevouts: boolean = false
   ): Promise<IdentityUpdateTransactionResult> {
     assertUnverifiedPrevoutsAllowed(allowUnverifiedPrevouts);
-    const identity = snapshotUpdateRequestValue(_identity);
+    const identity = snapshotRequestValue(_identity);
 
     identity.clearContentMultiMap();
     identity.revoke();
@@ -2542,7 +2911,7 @@ class VerusIdInterface {
     allowUnverifiedPrevouts: boolean = false
   ): Promise<IdentityUpdateTransactionResult> {
     assertUnverifiedPrevoutsAllowed(allowUnverifiedPrevouts);
-    const identity = snapshotUpdateRequestValue(_identity);
+    const identity = snapshotRequestValue(_identity);
 
     identity.clearContentMultiMap();
     identity.unrevoke();
@@ -2574,7 +2943,7 @@ class VerusIdInterface {
     unsignedTxHex: string,
     inputs: GetAddressUtxosResponse["result"],
     keys: string[][],
-    fundingApproval?: IdentityUpdateFundingApproval,
+    fundingApproval?: AnyIdentityUpdateFundingApproval,
     lockContext?: IdentityLockContext
   ): string {
     validateIdentityUpdateTransactionSize(unsignedTxHex);
@@ -2603,18 +2972,13 @@ class VerusIdInterface {
   }
 
   private async createGenericEnvelope<T extends GenericEnvelope, I>(
-    EnvelopeClass: new (params: (I)) => T,
+    EnvelopeClass: new (params: I) => T,
     params: I,
     primaryAddrWif?: string,
     getIdentityResult?: GetIdentityResponse["result"],
-    currentHeight?: number,
-    chainIAddr?: string
+    currentHeight?: number
   ): Promise<T> {
-    let chainId: string;
-
-    if (chainIAddr != null) chainId = chainIAddr;
-    else chainId = await this.getChainId();
-
+    // Signing uses the system carried in the envelope.
     const req = new EnvelopeClass(params)
 
     if (primaryAddrWif) {
@@ -2673,59 +3037,100 @@ class VerusIdInterface {
 
     const verifiableSig = envelope.signature!;
 
-    const sigInfo = await this.getSignatureInfo(
+    const signature = await this.readIdentitySignature(
       verifiableSig.identityID.toIAddress()!,
       verifiableSig.signatureAsVch!.toString('base64'),
       chainIAddr
     );
 
-    if (envelope.hasCreatedAt()) {
-      let blocktime;
-
-      if (sigBlockTime) blocktime = sigBlockTime;
-      else {
-        const _blockres = await this.interface.getBlock(sigInfo.height.toString());
-        if (_blockres.error) throw new Error(_blockres.error.message);
-
-        blocktime = (_blockres.result as BlockInfo).time;
-      }
-
-      if (
-        BigNumber(blocktime)
-          .minus(envelope.createdAt?.toString()!)
-          .abs()
-          .isGreaterThan(LOGIN_CONSENT_SIG_TIME_DIFF_THRESHOLD)
-      ) {
-        return false
-      }
-    } else {
-      return false
+    if (!await this.verifySignatureCreationTime(
+      envelope.hasCreatedAt() ? envelope.createdAt : undefined, signature.blockHeight, sigBlockTime
+    )) {
+      return false;
     }
-    
-    return this.verifyHash(
+
+    return this.verifyHashOrMessage(
       verifiableSig.identityID.toIAddress(),
-      verifiableSig.signatureAsVch.toString('base64'),
-      envelope.getDetailsIdentitySignatureHash(sigInfo.height),
-      getIdentityResult,
-      chainIAddr
+      signature,
+      envelope.getDetailsIdentitySignatureHash(signature.blockHeight),
+      getIdentityResult
     );
+  }
+
+  /** A shared signed-block time check; current request expiry is a separate policy. */
+  private async verifySignatureCreationTime(
+    createdAt: number | BN | undefined,
+    signedHeight: number,
+    sigBlockTime?: number,
+    rpc = this.interface
+  ): Promise<boolean> {
+    const timestamp = new BigNumber(createdAt?.toString() ?? NaN);
+
+    if (!timestamp.isInteger() || timestamp.isNegative() || timestamp.gt(Number.MAX_SAFE_INTEGER)) return false;
+
+    let blocktime = sigBlockTime;
+
+    if (blocktime == null) {
+      const response = await rpc.getBlock(signedHeight.toString());
+      if (response.error) throw new Error(response.error.message);
+
+      blocktime = (response.result as BlockInfo).time;
+    }
+
+    return Number.isSafeInteger(blocktime) && blocktime >= 0 &&
+      timestamp.minus(blocktime).abs().lte(IDENTITY_SIGNATURE_TIME_TOLERANCE_SECONDS);
+  }
+
+  /** Fresh RPC authority evidence, scoped to this connection's signing system. */
+  private async loadAuthorizationSignatureContext(
+    envelope: GenericEnvelope,
+    sigBlockTime?: number,
+    allowEncryptedDetails = false,
+    rpc = this.interface
+  ) {
+    validateAppAuthorizationEnvelope(envelope, true, allowEncryptedDetails);
+
+    const metadata = envelope.signature!;
+    const source = { rpc, systemID: await this.getChainId() };
+    const delegate: AppAuthorizationIdentity = {
+      identityID: metadata.identityID.toIAddress(),
+      systemID: metadata.systemID.toIAddress(),
+    };
+
+    if (delegate.systemID !== source.systemID) return undefined;
+
+    const signature = await this.getSignatureInfo(
+      delegate.identityID,
+      metadata.signatureAsVch.toString("base64"),
+      delegate.systemID
+    );
+    const [signedIdentity, currentIdentity, validTime] = await Promise.all([
+      loadIdentityRevision(source, delegate, signature.height),
+      loadIdentityRevision(source, delegate),
+      this.verifySignatureCreationTime(envelope.createdAt, signature.height, sigBlockTime, rpc),
+    ]);
+
+    if (!validTime ||
+        !inspectAuthorizationSigners(envelope, signedIdentity, currentIdentity).valid) {
+      return undefined;
+    }
+
+    return { source, delegate, signedIdentity, currentIdentity };
   }
 
   createGenericRequest = (
     params: GenericRequestInterface,
     primaryAddrWif?: string,
     getIdentityResult?: GetIdentityResponse["result"],
-    currentHeight?: number,
-    chainIAddr?: string
-  ) => this.createGenericEnvelope<GenericRequest, GenericRequestInterface>(GenericRequest, params, primaryAddrWif, getIdentityResult, currentHeight, chainIAddr);
+    currentHeight?: number
+  ) => this.createGenericEnvelope<GenericRequest, GenericRequestInterface>(GenericRequest, params, primaryAddrWif, getIdentityResult, currentHeight);
 
   createGenericResponse = (
     params: GenericResponseInterface,
     primaryAddrWif?: string,
     getIdentityResult?: GetIdentityResponse["result"],
-    currentHeight?: number,
-    chainIAddr?: string
-  ) => this.createGenericEnvelope<GenericResponse, GenericResponseInterface>(GenericResponse, params, primaryAddrWif, getIdentityResult, currentHeight, chainIAddr);
+    currentHeight?: number
+  ) => this.createGenericEnvelope<GenericResponse, GenericResponseInterface>(GenericResponse, params, primaryAddrWif, getIdentityResult, currentHeight);
 
   signGenericRequest = this.signGenericEnvelope<GenericRequest>;
   signGenericResponse = this.signGenericEnvelope<GenericResponse>;
@@ -2734,6 +3139,17 @@ class VerusIdInterface {
     const details = request.details;
 
     if (!Array.isArray(details)) return false;
+
+    // Authorization is a distinct bootstrap operation. The legacy method name
+    // must not let acceptUnsigned or unrelated detail types bypass admission.
+    if (hasAppAuthorizationRequest(request)) {
+      try {
+        validateAppAuthorizationRequest(request);
+        return true;
+      } catch {
+        return false;
+      }
+    }
 
     let authIndex = -1;
     let specialIndex = -1;
@@ -2779,14 +3195,49 @@ class VerusIdInterface {
     return true;
   }
 
+  /**
+   * Verify request admission; authorization bootstrap also checks current app
+   * policy and throws UnsupportedDelegatorProfileError for a reserved profile.
+   */
   verifyGenericRequest = async (
     envelope: GenericRequest,
     getIdentityResult?: GetIdentityResponse["result"],
     chainIAddr?: string,
     sigBlockTime?: number,
-    acceptUnsigned = false
+    acceptUnsigned = false,
+    resolveSystem?: AuthorizationSystemResolver
   ): Promise<boolean> => {
     if (!VerusIdInterface.validateUnsignedGenericRequest(envelope)) return false;
+
+    if (hasAppAuthorizationRequest(envelope)) {
+      const request = snapshotRequestValue(envelope);
+      const reads = openAuthorizationReads(this, resolveSystem);
+
+      try {
+        const context = await this.loadAuthorizationSignatureContext(request, sigBlockTime, false, reads.rpc);
+
+        if (!context || (chainIAddr != null && chainIAddr !== context.delegate.systemID)) return false;
+
+        // A future profile must not be bypassed by an older authorization flow.
+        // Inspect effective current content, not the request's signing-height CMM.
+        const source = await reads.delegatorSource(request, context.source);
+        await assertAppDelegatorProfileSupportedV1(source, {
+          systemID: source.systemID,
+          identityID: request.appOrDelegatorID!.toIAddress(),
+        });
+        validateAppAuthorizationRequest(request);
+        if (!envelope.toBuffer().equals(request.toBuffer())) return false;
+        await reads.assertCurrent();
+        validateAppAuthorizationRequest(request);
+
+        return reads.connectionsCurrent() && envelope.toBuffer().equals(request.toBuffer());
+      } catch (error) {
+        if (error instanceof UnsupportedDelegatorProfileError) throw error;
+        return false;
+      } finally {
+        reads.close();
+      }
+    }
 
     if (acceptUnsigned && !envelope.isSigned()) {
       return true;
@@ -2799,7 +3250,255 @@ class VerusIdInterface {
       sigBlockTime
     );
   };
+
+  /**
+   * Shared admission for any delegated handler. Supply a complete effective
+   * credential view and current wallet-control checks, then retain the handler's
+   * own approval and response-encryption requirements. No failed grant falls
+   * back to self-controlled or unscoped processing. A present delegator profile
+   * throws UnsupportedDelegatorProfileError so the wallet can explain rejection.
+   */
+  async verifyDelegatedGenericRequest(
+    envelope: GenericRequest,
+    options: VerifyDelegatedGenericRequestOptions
+  ): Promise<boolean> {
+    const request = snapshotRequestValue(envelope);
+    const retained = snapshotRequestValue(options);
+    const reads = openAuthorizationReads(this, retained.resolveSystem);
+
+    try {
+      if (hasAppAuthorizationRequest(request) || !request.hasAppOrDelegatorID() ||
+          !VerusIdInterface.validateUnsignedGenericRequest(request)) return false;
+
+      const authentication = request.details.find(
+        detail => detail instanceof AuthenticationRequestOrdinalVDXFObject
+      ) as AuthenticationRequestOrdinalVDXFObject | undefined;
+
+      // A historical signing block alone says nothing about freshness today.
+      // Other request types must supply their own signed freshness contract.
+      const isUnexpired = () => {
+        if (!authentication) return typeof retained.verifyFreshness === "function";
+
+        validateAuthenticationExpiry(authentication.data);
+        return true;
+      };
+
+      if (!isUnexpired()) return false;
+
+      const context = await this.loadAuthorizationSignatureContext(request, retained.sigBlockTime, false, reads.rpc);
+      if (!context) return false;
+
+      const delegatorSource = await reads.delegatorSource(request, context.source);
+      const appID = request.appOrDelegatorID!.toIAddress();
+      const grant = await verifyDelegatedAppAuthorization({
+        ...retained,
+        delegate: context.delegate,
+        appID,
+        delegatorSystemID: delegatorSource.systemID,
+        verifyDelegatorProfile: async delegator => {
+          // Reuse this phase's effective profile. The final read-scope check
+          // rejects any identity update made during asynchronous wallet work.
+          if (retained.verifyFreshness &&
+              await retained.verifyFreshness(snapshotRequestValue(request)) !== true) {
+            throw new Error("Delegated request freshness check failed.");
+          }
+
+          await assertAppDelegatorProfileSupportedV1(delegatorSource, delegator);
+        },
+        verifyAuthority: async credential => {
+          // Resolve immutable approval evidence alongside the current profile.
+          // The scope shares reads across candidates and checks freshness once.
+          const [identities, currentDelegator] = await Promise.all([
+            resolveAppAuthorizationIdentities(
+              { ...context.source, rootSystemID: retained.rootSystemID },
+              credential,
+              delegatorSource
+            ),
+            assertAppDelegatorProfileSupportedV1(delegatorSource, {
+              identityID: appID, systemID: delegatorSource.systemID,
+            }),
+          ]);
+          if (identities.delegateID !== context.delegate.identityID ||
+              identities.appID !== appID) return undefined;
+          return verifyAppDelegatorState(identities.delegator, currentDelegator) &&
+            inspectAuthorizationSigners(
+              request, context.signedIdentity, context.currentIdentity, identities.delegate
+            ).valid ? identities : undefined;
+        },
+      });
+
+      if (grant == null || !envelope.toBuffer().equals(request.toBuffer())) return false;
+      await reads.assertCurrent();
+
+      return isUnexpired() && reads.connectionsCurrent() && envelope.toBuffer().equals(request.toBuffer()) &&
+        options.user.identityID === retained.user.identityID &&
+        options.user.systemID === retained.user.systemID &&
+        options.rootSystemID === retained.rootSystemID;
+    } catch (error) {
+      if (error instanceof UnsupportedDelegatorProfileError) throw error;
+      return false;
+    } finally {
+      reads.close();
+    }
+  }
+
+  /**
+   * Verify a completion against the retained request and the resolved final user.
+   * For encrypted details, decryptDetails authenticates a detached descriptor and
+   * returns raw plaintext: the single VDXF-tagged DataDescriptor used by the
+   * wallet's response encryption. Its objectdata contains the original details
+   * bytes. Private keys stay in the callback; the SDK unwraps and validates data.
+   */
+  async verifyAppAuthorizationResponse(
+    response: GenericResponse,
+    request: GenericRequest,
+    user: AppAuthorizationResponseUser,
+    sigBlockTime?: number,
+    decryptDetails?: (descriptor: DataDescriptor) => Buffer | Promise<Buffer>
+  ): Promise<boolean> {
+    const retainedResponse = snapshotRequestValue(response);
+    const retainedRequest = snapshotRequestValue(request);
+    const retainedUser = snapshotRequestValue(user);
+    const rpc = this.interface;
+    const configuredChain = rpc.chain;
+
+    try {
+      const encrypted = retainedResponse.detailsAreEncrypted();
+      // A signed recipient is a confidentiality requirement, not a suggestion.
+      if (retainedRequest.hasEncryptResponseToAddress() && !encrypted) return false;
+      if (encrypted && typeof decryptDetails !== "function") return false;
+
+      const context = await this.loadAuthorizationSignatureContext(
+        retainedResponse, sigBlockTime, encrypted
+      );
+      if (!context) return false;
+
+      // Do not invoke private decryption for a response from an unexpected user.
+      if (context.delegate.identityID !== retainedUser.identityID ||
+          context.delegate.systemID !== retainedUser.systemID) return false;
+
+      let readableResponse = retainedResponse;
+      let currentIdentity = context.currentIdentity;
+
+      if (encrypted) {
+        const descriptor = (
+          retainedResponse.details[0] as DataDescriptorOrdinalVDXFObject
+        ).data;
+        const decryptedBytes = await decryptDetails!(snapshotRequestValue(descriptor));
+
+        // Authenticated encryption adds overhead. Bound parsing by the original
+        // ciphertext rather than trusting an arbitrarily large callback result.
+        if (!Buffer.isBuffer(decryptedBytes) || !decryptedBytes.length ||
+            decryptedBytes.length > descriptor.objectdata.length) return false;
+
+        // Parsed buffers may share slices; detach before the later authority RPC.
+        const plaintext = Buffer.from(decryptedBytes);
+
+        // Reuse the wallet's existing single-descriptor VDXF framing. Consume
+        // all bytes and reject flags/encodings that serialization would repair.
+        const decoded = new VDXFDataDescriptor();
+        if (decoded.fromBuffer(plaintext) !== plaintext.length ||
+            decoded.vdxfkey !== DataDescriptorKey.vdxfid ||
+            !decoded.version.eq(VDXF_OBJECT_DEFAULT_VERSION) ||
+            !decoded.dataDescriptor.isValid() ||
+            !decoded.dataDescriptor.flags.eq(decoded.dataDescriptor.calcFlags()) ||
+            decoded.dataDescriptor.hasEncryptedData() ||
+            !decoded.toBuffer().equals(plaintext)) return false;
+
+        const details = decoded.dataDescriptor.objectdata;
+        readableResponse = snapshotRequestValue(retainedResponse);
+        readableResponse.flags = readableResponse.flags.xor(
+          GenericResponse.FLAG_DETAILS_ARE_ENCRYPTED
+        );
+
+        // Keep the authenticated metadata and MULTI_DETAILS flag. The signature
+        // belongs to retainedResponse; never verify it against this plaintext view.
+        if (readableResponse.setDetailsFromBuffer(details) !== details.length ||
+            !readableResponse.getDetailsBuffer().equals(details)) return false;
+
+        // Decryption may await wallet work. Refresh U's authority and parent
+        // before accepting, still checking signers against the signed ciphertext.
+        currentIdentity = await loadIdentityRevision(context.source, context.delegate);
+        if (!inspectAuthorizationSigners(
+          retainedResponse, context.signedIdentity, currentIdentity
+        ).valid) return false;
+      }
+
+      // Parent constraints use RPC state rather than a caller-supplied label.
+      validateAppAuthorizationResponse(readableResponse, retainedRequest, {
+        ...retainedUser,
+        parentID: currentIdentity.identity.parent,
+      });
+
+      // Revalidate before serialization so callback-time descriptor mutations
+      // cannot disappear through the descriptor codec's flag normalization.
+      validateAppAuthorizationEnvelope(response, true, encrypted);
+
+      return this.interface === rpc && rpc.chain === configuredChain &&
+        response.toBuffer().equals(retainedResponse.toBuffer()) &&
+        request.toBuffer().equals(retainedRequest.toBuffer()) &&
+        user.identityID === retainedUser.identityID && user.systemID === retainedUser.systemID;
+    } catch {
+      return false;
+    }
+  }
+
   verifyGenericResponse = this.verifyGenericEnvelope<GenericResponse>;
+}
+
+/** Share reads on a single chain and recheck every participating chain before admission. */
+function openAuthorizationReads(client: VerusIdInterface, resolveSystem?: AuthorizationSystemResolver) {
+  const connections: {
+    client: VerusIdInterface;
+    rpc: RegistrationRpc;
+    chain: string;
+    endpoint: string | undefined;
+    reads: AuthorizationReadScope<RegistrationRpc>;
+  }[] = [];
+
+  function open(connection: VerusIdInterface) {
+    const rpc = connection.interface;
+    const reads = createAuthorizationReadScope(rpc);
+    connections.push({
+      client: connection, rpc, reads,
+      chain: rpc.chain,
+      endpoint: rpc.instance?.defaults?.baseURL,
+    });
+    return reads.rpc;
+  }
+
+  return {
+    rpc: open(client),
+    async delegatorSource(request: GenericRequest, delegate: { rpc: RegistrationRpc; systemID: string }) {
+      const systemID = request.getDelegatorSystemID();
+      if (systemID === delegate.systemID) return delegate;
+      if (!resolveSystem) throw new Error("A client for the delegator system is required.");
+
+      // The profile lookup checks the remote tip. Check the signing RPC's actual chain as well.
+      const [remote, tip] = await Promise.all([resolveSystem(systemID), delegate.rpc.getInfo()]);
+      if (tip.error || tip.result?.chainid !== delegate.systemID) {
+        throw new Error("The signing RPC does not match the delegate system.");
+      }
+      const rpc = open(remote);
+      if (await remote.getChainId() !== systemID) {
+        throw new Error("The selected RPC does not match the delegator system.");
+      }
+      return { rpc, systemID };
+    },
+    assertCurrent() {
+      return Promise.all(connections.map(({ rpc, reads }) => rpc === reads.rpc ? undefined : reads.assertCurrent()));
+    },
+    connectionsCurrent() {
+      return connections.every(({ client, rpc, chain, endpoint }) =>
+        client.interface === rpc && rpc.chain === chain && rpc.instance?.defaults?.baseURL === endpoint
+      );
+    },
+    close() {
+      for (const { rpc, reads } of connections) {
+        if (rpc !== reads.rpc) reads.close();
+      }
+    },
+  };
 }
 
 export default VerusIdInterface

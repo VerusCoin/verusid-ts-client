@@ -6,8 +6,26 @@ export type {
   AddressUtxos,
   CurrencyTransferOutput,
   IdentityUpdateCurrencyTransferOptions,
+  IdentityUpdateBatchEntry,
+  IdentityUpdatesTransactionOptions,
+  IdentityUpdatesTransactionResult,
   IdentityUpdateTransactionResult
 } from "./VerusIdInterface";
+export type { AuthorizationSystemResolver, VerifyDelegatedGenericRequestOptions } from "./VerusIdInterface";
+export * from "./authorization/handshake";
+export * from "./authorization/authority";
+export * from "./authorization/grants";
+export * from "./authorization/identities";
+export * from "./authorization/profile";
+export { UnsupportedDelegatorProfileError } from "verus-typescript-primitives";
+export * from "./requests/validation";
+export * from "./constants/time";
+export * from "./constants/numbers";
+export { getUnixTime } from "./utils/time";
+export { snapshotRequestValue } from "./utils/requestSnapshot";
+export * from "./identity/identityAuthority";
+export * from "./identity/identityContent";
+export * from "./identity/signatures";
 
 export type {
   ResolveIdentityRegistrationRequest,
@@ -59,7 +77,7 @@ export {
 }
 
 export { verifyIdentityUpdateFunding } from "./identity/updateFundingVerification";
-export type { IdentityUpdateFundingApproval, IdentityUpdateSigningInput } from "./identity/updateFundingVerification";
+export type { AnyIdentityUpdateFundingApproval, IdentityUpdateFundingApproval, IdentityUpdatesFundingApproval, IdentityUpdateOutpoint, IdentityUpdateSigningInput } from "./identity/updateFundingVerification";
 export { verifyIdentityUpdateData } from "./identity/updateDataVerification";
 export type { IdentityUpdateDataDecryptor, IdentityUpdateDataDecryptionContext } from "./identity/updateDataVerification";
 export type { LocalIdentityUploadCrypto } from "./identity/localUpdateData";
@@ -75,3 +93,6 @@ export {
 } from "./identity/updateLimits";
 
 export type { IdentityLockContext } from "./identity/identityLocks";
+
+export { createAuthorizationReadScope } from "./authorization/readScope";
+export type { AuthorizationReadScope } from "./authorization/readScope";
