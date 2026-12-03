@@ -96,7 +96,7 @@ describe("shared signature creation-time check", () => {
         systemID: CompactIAddressObject.fromAddress(VERUSTEST_I_ADDR),
       }),
       details: [new AuthenticationRequestOrdinalVDXFObject()],
-    }, keys[0].toWIF(), state, HEIGHT, VERUSTEST_I_ADDR);
+    }, keys[0].toWIF(), state, HEIGHT);
 
     for (const [blockTime, expected] of [[CREATED_AT + 3600, true], [CREATED_AT + 3601, false], [NaN, false]] as const) {
       expect(await client.verifyLoginConsentRequest(legacy, state, VERUSTEST_I_ADDR, blockTime)).toBe(expected);

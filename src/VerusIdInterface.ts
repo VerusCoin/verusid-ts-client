@@ -3118,21 +3118,18 @@ class VerusIdInterface {
     return { source, delegate, signedIdentity, currentIdentity };
   }
 
-  // Keep the legacy chainIAddr arguments at the public API boundary.
   createGenericRequest = (
     params: GenericRequestInterface,
     primaryAddrWif?: string,
     getIdentityResult?: GetIdentityResponse["result"],
-    currentHeight?: number,
-    chainIAddr?: string
+    currentHeight?: number
   ) => this.createGenericEnvelope<GenericRequest, GenericRequestInterface>(GenericRequest, params, primaryAddrWif, getIdentityResult, currentHeight);
 
   createGenericResponse = (
     params: GenericResponseInterface,
     primaryAddrWif?: string,
     getIdentityResult?: GetIdentityResponse["result"],
-    currentHeight?: number,
-    chainIAddr?: string
+    currentHeight?: number
   ) => this.createGenericEnvelope<GenericResponse, GenericResponseInterface>(GenericResponse, params, primaryAddrWif, getIdentityResult, currentHeight);
 
   signGenericRequest = this.signGenericEnvelope<GenericRequest>;
