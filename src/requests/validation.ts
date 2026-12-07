@@ -1,6 +1,8 @@
 import BN from "bn.js";
 import {
+  AUTHENTICATION_REQUEST_VDXF_ORDINAL,
   AuthenticationRequestDetails,
+  AuthenticationRequestOrdinalVDXFObject,
   CompactIAddressObject,
   DATA_DESCRIPTOR_VDXF_ORDINAL,
   DataDescriptor,
@@ -10,6 +12,7 @@ import {
   I_ADDR_VERSION,
   OrdinalVDXFObject,
   RecipientConstraint,
+  SaplingPaymentAddress,
   decodeDestination,
 } from "verus-typescript-primitives";
 import { GenericEnvelope } from "verus-typescript-primitives/dist/vdxf/classes/envelope/GenericEnvelope";
@@ -99,6 +102,7 @@ export function validateAuthenticationRequestDetails(
   if (
     !(authentication instanceof AuthenticationRequestDetails) ||
     !BN.isBN(authentication.flags) ||
+    authentication.flags!.isNeg() ||
     !authentication.flags!.eq(authentication.calcFlags(new BN(0))) ||
     !authentication.isValid()
   ) {
@@ -118,6 +122,52 @@ export function validateAuthenticationRequestDetails(
   }
 
   validateRecipientConstraints(authentication.recipientConstraints);
+}
+
+/** Recognize the request bit even when the ordinal's class and wire type disagree. */
+export function requestsStorageIdentities(request: GenericRequest): boolean {
+  return Array.isArray(request.details) && request.details.some(detail => {
+    const flags = (detail?.data as AuthenticationRequestDetails)?.flags;
+    return (detail instanceof AuthenticationRequestOrdinalVDXFObject ||
+      (BN.isBN(detail?.type) && detail.type.eq(AUTHENTICATION_REQUEST_VDXF_ORDINAL))) &&
+      BN.isBN(flags) && !flags!.isNeg() &&
+      !flags!.and(AuthenticationRequestDetails.FLAG_RETURN_STORAGE_IDENTITIES).isZero();
+  });
+}
+
+/** A Sapling reply destination contains an 11-byte diversifier and a 32-byte public key. */
+export function isResponseRecipient(value: unknown): value is SaplingPaymentAddress {
+  return value instanceof SaplingPaymentAddress &&
+    Buffer.isBuffer(value.d) && value.d.length === 11 &&
+    Buffer.isBuffer(value.pkD) && value.pkD.length === 32;
+}
+
+/** Check the signed fields and expiry of a basic storage lookup before either side uses it. */
+export function validateStorageIdentityRequest(request: GenericRequest): AuthenticationRequestDetails {
+  validateSignedGenericEnvelope(request);
+  const [detail] = request.details;
+
+  if (request.details.length !== 1 || !(detail instanceof AuthenticationRequestOrdinalVDXFObject) ||
+      !detail.type.eq(AUTHENTICATION_REQUEST_VDXF_ORDINAL)) {
+    throw new Error("Storage discovery requires a basic authentication request.");
+  }
+
+  const authentication = detail.data;
+  validateAuthenticationExpiry(authentication);
+
+  if (!authentication.returnStorageIdentities() || !request.hasAppOrDelegatorID() ||
+      !request.hasEncryptResponseToAddress() || !isResponseRecipient(request.encryptResponseToAddress)) {
+    throw new Error("Storage discovery requires a delegate scope and an encrypted reply destination.");
+  }
+
+  if (!request.hasRequestID() || !authentication.hasRequestID() ||
+      request.requestID!.address !== authentication.requestID!.address ||
+      !request.hasCreatedAt() ||
+      authentication.expiryTime!.lte(request.createdAt!)) {
+    throw new Error("Storage discovery requires matching request IDs and a valid expiry.");
+  }
+
+  return authentication;
 }
 
 /** Require a signed authentication deadline that has not reached the current time. */

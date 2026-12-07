@@ -536,6 +536,53 @@ never replay the aggregated content map. Durable gift jobs, encrypted persistenc
 explicit authorization review, control-transfer confirmation and broadcast
 reconciliation remain the integrating wallet's responsibility.
 
+### Discover storage identities during sign-in
+
+A delegate that has lost its local records can ask the wallet for the storage
+identities in the selected user's current grant. Use a basic login with a single
+authentication detail, the app ID, a fresh request ID, a creation time, an expiry
+and an encrypted reply address. Sign the request with the delegate key and keep
+the signed request and its reply decryption key until the login completes.
+
+```ts
+const authentication = new primitives.AuthenticationRequestDetails({
+  flags: primitives.AuthenticationRequestDetails.FLAG_RETURN_STORAGE_IDENTITIES,
+  requestID, // Same compact ID as the enclosing GenericRequest.
+  expiryTime,
+});
+```
+
+In the wallet, call `getDelegatedStorageIdentities` immediately before building
+the reply. It takes the same grant records and control checks as
+`verifyDelegatedGenericRequest`. An accepted grant returns its verified
+`{ identityID, systemID }` pairs in relationship order. An empty array confirms
+the grant has no storage. If verification fails or the list was not requested,
+the result is `undefined` and the wallet must omit the list. An unsupported
+delegator profile raises `UnsupportedDelegatorProfileError`.
+
+```ts
+const storageIdentities = await delegateClient.getDelegatedStorageIdentities(request, options);
+const reply = new primitives.AuthenticationResponseDetails({ requestID, storageIdentities });
+```
+
+Encrypt the reply details to the address in the signed request and sign the
+response as the selected user. Echo the envelope request ID and the basic-login
+request hash from `request.getRawDataSha256()`. On the app side, use the client
+for the response signer's system and the decryptor for this outstanding login.
+Pass an expected user as the fourth argument if the app already knows who
+should sign. Otherwise the verified signer must satisfy the request's recipient
+constraints.
+
+```ts
+const storage = await userClient.verifyAuthenticationStorageResponse(response, request, decryptDetails);
+```
+
+This returns the verified list, including `[]`, or `undefined` when the response
+is missing the list or fails verification. These are storage locations reported
+by the signer. Before using one, verify the expected user binding and the app’s
+current control on that system. Channel key recovery uses a separate app-encryption
+request.
+
 ## Contributing
 
 Contributions to `verusid-ts-client` are welcome! Please refer to the project's issues page for proposed features and bug reports. Follow the contribution guidelines for pull requests.

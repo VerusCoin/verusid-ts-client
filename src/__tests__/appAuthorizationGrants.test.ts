@@ -252,7 +252,10 @@ describe("independent delegated grant checks", () => {
     const f = fixture(true);
     f.options.records = decodeAppAuthorizationRecords([...f.entries, ...f.entries]);
 
-    expect(await verifyDelegatedAppAuthorization(f.options)).toBeDefined();
+    const grant = await verifyDelegatedAppAuthorization(f.options);
+    expect(grant?.storageIdentities).toEqual([
+      { identityID: f.binding.data.storageID, systemID: DELEGATE.systemID },
+    ]);
     expect(f.options.verifyStorageControl).toHaveBeenCalledTimes(1);
     const [binding, keys] = (f.options.verifyStorageControl as jest.Mock).mock.calls[0];
     expect(binding.data.storageSystemID).toBe(DELEGATE.systemID);
@@ -289,7 +292,10 @@ describe("independent delegated grant checks", () => {
     f.options.records = decodeAppAuthorizationRecords([f.grant, f.binding].map((record, i) => ({
       ...f.entries[i], credential: record.toCredential(),
     })));
-    expect(await verifyDelegatedAppAuthorization(f.options)).toBeDefined();
+    const grant = await verifyDelegatedAppAuthorization(f.options);
+    expect(grant?.storageIdentities).toEqual([
+      { identityID: f.binding.data.storageID, systemID: address(22) },
+    ]);
     expect(f.options.verifyStorageControl).toHaveBeenCalledWith(f.binding, [f.key]);
     (f.options.verifyStorageControl as jest.Mock).mockResolvedValue(false);
     expect(await verifyDelegatedAppAuthorization(f.options)).toBeUndefined();

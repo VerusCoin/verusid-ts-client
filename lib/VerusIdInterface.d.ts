@@ -1,5 +1,5 @@
 import { AxiosRequestConfig } from "axios";
-import { GetIdentityResponse, LoginConsentRequest, LoginConsentChallenge, LoginConsentProvisioningRequest, LoginConsentProvisioningChallenge, LoginConsentResponse, LoginConsentDecision, LoginConsentProvisioningDecision, LoginConsentProvisioningResponse, SignedSessionObject, SignedSessionObjectData, VerusPayInvoice, VerusPayInvoiceDetails, Identity, GetAddressUtxosResponse, FundRawTransactionResponse, IdentityUpdateRequestDetails, GenericRequest, GenericRequestInterface, GenericResponse, GenericResponseInterface, DataDescriptor, TransferDestination } from "verus-typescript-primitives";
+import { GetIdentityResponse, LoginConsentRequest, LoginConsentChallenge, LoginConsentProvisioningRequest, LoginConsentProvisioningChallenge, LoginConsentResponse, LoginConsentDecision, LoginConsentProvisioningDecision, LoginConsentProvisioningResponse, SignedSessionObject, SignedSessionObjectData, VerusPayInvoice, VerusPayInvoiceDetails, Identity, GetAddressUtxosResponse, FundRawTransactionResponse, IdentityUpdateRequestDetails, GenericRequest, GenericRequestInterface, GenericResponse, GenericResponseInterface, DataDescriptor, AppAuthorizationIdentity, TransferDestination } from "verus-typescript-primitives";
 import { VerusdRpcInterface } from "verusd-rpc-ts-client";
 import { RegistrationRpc } from "./identity/registrationRpc";
 import BigNumber from "bignumber.js";
@@ -12,7 +12,7 @@ import { IdentityUpdateDataDecryptor } from "./identity/updateDataVerification";
 import { LocalIdentityUploadCrypto } from "./identity/localUpdateData";
 import { AppAuthorizationResponseUser } from "./authorization/handshake";
 import { DelegatedAppAuthorizationOptions } from "./authorization/grants";
-/** Select a trusted client when the signed request places the delegator on another system. */
+/** Select a trusted client for delegator or recipient evidence on another system. */
 export type AuthorizationSystemResolver = (systemID: string) => VerusIdInterface | Promise<VerusIdInterface>;
 export interface VerifyDelegatedGenericRequestOptions extends Omit<DelegatedAppAuthorizationOptions, "delegate" | "appID" | "delegatorSystemID" | "verifyAuthority" | "verifyDelegatorProfile"> {
     resolveSystem?: AuthorizationSystemResolver;
@@ -297,6 +297,12 @@ declare class VerusIdInterface {
      */
     verifyDelegatedGenericRequest(envelope: GenericRequest, options: VerifyDelegatedGenericRequestOptions): Promise<boolean>;
     /**
+     * Resolve the requested storage for a signed, encrypted login reply.
+     * An empty array identifies a verified grant with no storage bindings.
+     */
+    getDelegatedStorageIdentities(envelope: GenericRequest, options: VerifyDelegatedGenericRequestOptions): Promise<AppAuthorizationIdentity[] | undefined>;
+    private verifyDelegatedRequestGrant;
+    /**
      * Verify a completion against the retained request and the resolved final user.
      * For encrypted details, decryptDetails authenticates a detached descriptor and
      * returns raw plaintext: the single VDXF-tagged DataDescriptor used by the
@@ -304,6 +310,15 @@ declare class VerusIdInterface {
      * bytes. Private keys stay in the callback; the SDK unwraps and validates data.
      */
     verifyAppAuthorizationResponse(response: GenericResponse, request: GenericRequest, user: AppAuthorizationResponseUser, sigBlockTime?: number, decryptDetails?: (descriptor: DataDescriptor) => Buffer | Promise<Buffer>): Promise<boolean>;
+    /**
+     * Read a storage list from the wallet's signed, encrypted basic-login reply.
+     * Pass the retained request and its decryptor. If the wallet selects the user,
+     * omit the expected user and the verified signer must meet the login constraints.
+     * An empty list is a valid answer. An invalid or missing answer yields undefined.
+     */
+    verifyAuthenticationStorageResponse(response: GenericResponse, request: GenericRequest, decryptDetails: (descriptor: DataDescriptor) => Buffer | Promise<Buffer>, user?: AppAuthorizationResponseUser, sigBlockTime?: number): Promise<AppAuthorizationIdentity[] | undefined>;
+    /** Verify the signed ciphertext and read its detached details under the signer's current authority. */
+    private readVerifiedAuthorizationResponse;
     verifyGenericResponse: (envelope: GenericResponse, getIdentityResult?: GetIdentityResponse["result"], chainIAddr?: string, sigBlockTime?: number) => Promise<boolean>;
 }
 export default VerusIdInterface;

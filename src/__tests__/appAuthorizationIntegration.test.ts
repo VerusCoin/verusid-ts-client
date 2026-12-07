@@ -2,9 +2,17 @@ import BN from "bn.js";
 import { createCipheriv, createDecipheriv, randomBytes } from "crypto";
 import { ECPair, networks, Transaction } from "@bitgo/utxo-lib";
 import {
+  AppAuthorizationIdentity,
+  AuthenticationRequestDetails,
+  AuthenticationRequestOrdinalVDXFObject,
+  AuthenticationResponseDetails,
+  AuthenticationResponseOrdinalVDXFObject,
+  VerifiableSignatureData,
   AppAuthorizationOutcome,
   AppAuthorizationResponseOrdinalVDXFObject,
   AuthorizationCredential,
+  AuthorizationStorageBindingCredential,
+  deriveAppAuthorizationStorageManifest,
   DEFAULT_VERUS_CHAINID,
   TESTNET_VERUS_CHAINID,
   CompactIAddressObject,
@@ -167,12 +175,14 @@ async function request(
   bootstrap = true,
   recipientConstraints?: RecipientConstraint[],
   delegateSystemID = SYSTEM,
-  options: Pick<CreateAppAuthorizationRequestParams, "delegatorSystemID" | "appEncryption"> = {}
+  options: Pick<CreateAppAuthorizationRequestParams, "delegatorSystemID" | "appEncryption"> &
+    { returnStorageIdentities?: boolean } = {}
 ) {
+  const { returnStorageIdentities, ...authorizationOptions } = options;
   const envelope = createAppAuthorizationRequest({
     appID: APP,
     delegate: { systemID: delegateSystemID, identityID: DELEGATE },
-    ...options,
+    ...authorizationOptions,
     requestID: identityAddress(6),
     createdAt: new BN(NOW),
     expiryTime: new BN(NOW + 3600),
@@ -185,6 +195,11 @@ async function request(
     // An ordinary later authentication request uses the same delegated scope.
     envelope.details = [envelope.details[0]];
     envelope.flags = envelope.flags.xor(GenericRequest.FLAG_MULTI_DETAILS);
+  }
+
+  if (returnStorageIdentities) {
+    const login = (envelope.details[0] as AuthenticationRequestOrdinalVDXFObject).data;
+    login.flags = login.flags!.or(AuthenticationRequestDetails.FLAG_RETURN_STORAGE_IDENTITIES);
   }
 
   return client.signGenericRequest(
@@ -321,6 +336,64 @@ describe("authorization admission through VerusIdInterface", () => {
 });
 
 describe("delegated handler admission", () => {
+  test("returns only the verified grant's storage, in relationship order", async () => {
+    const f = fixture();
+    const login = await request(f.client, f.signed, false, undefined, SYSTEM, { returnStorageIdentities: true });
+    const options = approval(f.original);
+    const lookup = () => f.client.getDelegatedStorageIdentities(login, options);
+
+    expect(await lookup()).toEqual([]);
+    const { record, source } = options.records[0];
+    const grant = record as AuthorizationCredential;
+    const storage = [SYSTEM, identityAddress(21)].map((systemID, index) =>
+      new AuthorizationStorageBindingCredential({
+        version: AuthorizationStorageBindingCredential.VERSION_CURRENT,
+        grantID: grant.data.grantID,
+        relationshipIndex: index,
+        storageID: identityAddress(22),
+        storageSystemID: systemID,
+      })
+    );
+    grant.data.flags = AuthorizationCredential.FLAG_CONTAINS_STORAGE_BINDINGS;
+    grant.data.storageManifestHash = deriveAppAuthorizationStorageManifest(storage);
+    options.records.push(...storage.slice().reverse().map(record => ({ record, source })));
+
+    expect(await lookup()).toEqual(storage.map(({ data }) => ({
+      identityID: data.storageID, systemID: data.storageSystemID,
+    })));
+
+    // Losing control of one binding invalidates this grant, including its other binding.
+    options.verifyStorageControl = async binding => binding.data.relationshipIndex === 0;
+    expect(await lookup()).toBeUndefined();
+    options.records = [];
+    expect(await lookup()).toBeUndefined();
+  });
+
+  test("requires an opted-in, scoped, signed basic login with an encrypted reply and a matching user", async () => {
+    const f = fixture();
+    const options = approval(f.original);
+    const discover = { returnStorageIdentities: true };
+    const lookup = (login: GenericRequest) => f.client.getDelegatedStorageIdentities(login, options);
+
+    expect(await lookup(await request(f.client, f.signed, false))).toBeUndefined();
+    expect(await lookup(await request(f.client, f.signed, true, undefined, SYSTEM, discover))).toBeUndefined();
+
+    const otherUser = [RecipientConstraint.requiredIDFromAddress(identityAddress(99))];
+    expect(await lookup(await request(f.client, f.signed, false, otherUser, SYSTEM, discover))).toBeUndefined();
+
+    const login = await request(f.client, f.signed, false, undefined, SYSTEM, discover);
+    login.encryptResponseToAddress = undefined;
+    login.flags = login.flags.xor(GenericRequest.FLAG_HAS_ENCRYPT_RESPONSE_TO_ADDRESS);
+    await f.client.signGenericRequest(login, KEY.toWIF(), f.signed, SIGNED_HEIGHT);
+    expect(await lookup(login)).toBeUndefined();
+
+    const unsigned = await request(f.client, f.signed, false, undefined, SYSTEM, discover);
+    unsigned.signature = undefined;
+    unsigned.flags = unsigned.flags.xor(GenericRequest.FLAG_SIGNED);
+    expect(await f.client.verifyGenericRequest(unsigned, undefined, undefined, undefined, true)).toBe(false);
+    expect(await lookup(unsigned)).toBeUndefined();
+  });
+
   test("combines real signed-height signatures, the saved baseline, and current wallet control", async () => {
     const f = fixture();
     const envelope = await request(f.client, f.signed, false);
@@ -836,6 +909,21 @@ describe("signed completion correlation", () => {
       createdAt: new BN(NOW),
     });
 
+    return {
+      ...user,
+      delegateClient: delegate.client,
+      request: envelope,
+      selectedUser: { ...RESPONSE_USER },
+      ...await encryptReply(response, user, detailsBytes, encodePlaintext),
+    };
+  }
+
+  async function encryptReply(
+    response: GenericResponse,
+    user: ReturnType<typeof fixture>,
+    detailsBytes = (reply: GenericResponse) => reply.getDetailsBuffer(),
+    encodePlaintext = (wrapper: VDXFDataDescriptor) => wrapper.toBuffer()
+  ) {
     // Match Mobile's tagged plaintext wrapper. AES-GCM exercises authenticated
     // callback decryption here; this fixture does not assert Sapling interoperability.
     const plaintext = encodePlaintext(
@@ -887,15 +975,104 @@ describe("signed completion correlation", () => {
       ]);
     });
 
-    return {
-      ...user,
-      delegateClient: delegate.client,
-      request: envelope,
-      response: received,
-      selectedUser: { ...RESPONSE_USER },
-      decrypt,
-    };
+    return { response: received, decrypt };
   }
+
+  async function storageLoginReply(
+    storageIdentities?: AppAuthorizationIdentity[],
+    alter?: (request: GenericRequest, response: GenericResponse) => void
+  ) {
+    const delegate = fixture();
+    const login = await request(delegate.client, delegate.signed, false, [
+      RecipientConstraint.requiredParentFromAddress(SYSTEM),
+    ], SYSTEM, { returnStorageIdentities: true });
+
+    // The chosen user can sign on another system while the app stays on the delegate's system.
+    const user = fixture(USER.systemID, USER.identityID);
+    const response = new GenericResponse({
+      signature: new VerifiableSignatureData({
+        version: VerifiableSignatureData.DEFAULT_VERSION,
+        systemID: CompactIAddressObject.fromAddress(USER.systemID),
+        identityID: CompactIAddressObject.fromAddress(USER.identityID),
+      }),
+      appOrDelegatorID: login.appOrDelegatorID,
+      requestID: login.requestID,
+      requestHash: login.getRawDataSha256(),
+      createdAt: new BN(NOW),
+      details: [new AuthenticationResponseOrdinalVDXFObject({
+        data: new AuthenticationResponseDetails({ requestID: login.requestID, storageIdentities }),
+      })],
+    });
+
+    alter?.(login, response);
+    return { ...user, login, ...await encryptReply(response, user) };
+  }
+
+  test.each([
+    { entries: [] },
+    { entries: [{ identityID: identityAddress(8), systemID: identityAddress(9) }] },
+  ])(
+    "reads the encrypted storage list from the wallet-selected signer",
+    async ({ entries }) => {
+      const f = await storageLoginReply(entries);
+      expect(await f.client.verifyAuthenticationStorageResponse(
+        f.response, f.login, f.decrypt
+      )).toEqual(entries);
+      expect(await f.client.verifyAuthenticationStorageResponse(
+        f.response, f.login, f.decrypt, { ...USER, identityID: APP }, NOW
+      )).toBeUndefined();
+      expect(f.decrypt).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  test.each(["ivk", "ssk"] as const)("rejects an encrypted reply exposing its %s", async key => {
+    const f = await storageLoginReply([]);
+    const descriptor = (f.response.details[0] as DataDescriptorOrdinalVDXFObject).data;
+    descriptor[key] = Buffer.alloc(32, 1);
+    descriptor.flags = descriptor.calcFlags();
+    await f.client.signGenericResponse(f.response, KEY.toWIF(), f.signed, SIGNED_HEIGHT);
+
+    expect(await f.client.verifyAuthenticationStorageResponse(f.response, f.login, f.decrypt)).toBeUndefined();
+    expect(f.decrypt).not.toHaveBeenCalled();
+  });
+
+  test("rechecks the login deadline after decryption", async () => {
+    const f = await storageLoginReply([]);
+    const result = await f.client.verifyAuthenticationStorageResponse(f.response, f.login, descriptor => {
+      (Date.now as jest.Mock).mockReturnValue((NOW + 3600) * 1000);
+      return f.decrypt(descriptor);
+    });
+
+    expect(result).toBeUndefined();
+    expect(f.decrypt).toHaveBeenCalledTimes(1);
+  });
+
+  test.each(["missingList", "unrequested", "hash", "scope", "outerID", "innerID", "version", "expired", "tooEarly", "tooLate"])(
+    "rejects a storage reply with %s", async failure => {
+      const f = await storageLoginReply(failure === "missingList" ? undefined : [], (login, reply) => {
+        if (failure === "unrequested") {
+          const auth = (login.details[0] as AuthenticationRequestOrdinalVDXFObject).data;
+          auth.flags = auth.flags!.xor(AuthenticationRequestDetails.FLAG_RETURN_STORAGE_IDENTITIES);
+          reply.requestHash = login.getRawDataSha256();
+        }
+        if (failure === "hash") reply.requestHash = login.getRawDataSha256(true);
+        if (failure === "scope") reply.appOrDelegatorID = CompactIAddressObject.fromAddress(DELEGATE);
+        if (failure === "outerID") reply.requestID = CompactIAddressObject.fromAddress(APP);
+        if (failure === "innerID") {
+          (reply.details[0] as AuthenticationResponseOrdinalVDXFObject).data.requestID =
+            CompactIAddressObject.fromAddress(APP);
+        }
+        if (failure === "version") reply.details[0].version = new BN(99);
+        if (failure === "tooEarly") reply.createdAt = login.createdAt!.subn(1);
+        if (failure === "tooLate") reply.createdAt = new BN(NOW + 3600);
+      });
+      if (failure === "expired") (Date.now as jest.Mock).mockReturnValue((NOW + 3600) * 1000);
+
+      expect(await f.client.verifyAuthenticationStorageResponse(
+        f.response, f.login, f.decrypt, USER, NOW
+      )).toBeUndefined();
+    }
+  );
 
   test.each([undefined, false] as const)("rejects a plaintext completion before RPC or decryption (appEncryption=%s)", async appEncryption => {
     const f = await encryptedCompletion(undefined, undefined, { appEncryption });

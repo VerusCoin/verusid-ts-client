@@ -15,6 +15,10 @@ export interface SourcedAppAuthorizationRecord<T extends AppAuthorizationRecord 
     record: T;
     source: AppAuthorizationCredentialSource;
 }
+export interface VerifiedAppAuthorizationGrant extends SourcedAppAuthorizationRecord<AuthorizationCredential> {
+    /** Current storage bindings from this grant, in signed manifest order. */
+    storageIdentities: AppAuthorizationIdentity[];
+}
 /**
  * Decode locally decrypted generic credentials while preserving their origin.
  * Unknown credential types are unrelated user content. Malformed authorization
@@ -70,4 +74,4 @@ export declare function verifyAppAuthorizationStorageState(binding: Authorizatio
  * UnsupportedDelegatorProfileError propagates so callers can explain why a
  * future profile cannot be handled by this version.
  */
-export declare function verifyDelegatedAppAuthorization(options: DelegatedAppAuthorizationOptions): Promise<SourcedAppAuthorizationRecord<AuthorizationCredential> | undefined>;
+export declare function verifyDelegatedAppAuthorization(options: DelegatedAppAuthorizationOptions): Promise<VerifiedAppAuthorizationGrant | undefined>;

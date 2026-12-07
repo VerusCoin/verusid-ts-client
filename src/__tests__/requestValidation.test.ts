@@ -192,10 +192,19 @@ describe("shared authentication validation", () => {
     );
   });
 
-  test.each([new BN(-1), new BN(8)])(
+  test("accepts the storage discovery flag without an additional authentication field", () => {
+    const authentication = new AuthenticationRequestDetails({
+      flags: AuthenticationRequestDetails.FLAG_RETURN_STORAGE_IDENTITIES,
+    });
+
+    expect(() => validateAuthenticationRequestDetails(authentication)).not.toThrow();
+  });
+
+  test.each([new BN(-1), new BN(16)])(
     "rejects unsupported authentication flags %s",
     (flags) => {
-      const authentication = new AuthenticationRequestDetails({ flags });
+      const authentication = new AuthenticationRequestDetails();
+      authentication.flags = flags;
       expect(() =>
         validateAuthenticationRequestDetails(authentication)
       ).toThrow(/presence flags/);

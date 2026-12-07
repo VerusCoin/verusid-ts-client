@@ -64,6 +64,8 @@ export declare function createAppAuthorizationRequest(params: CreateAppAuthoriza
  * replay cache and does not promise exactly-once execution across devices.
  */
 export declare function getAppAuthorizationOperationID(request: GenericRequest): string;
+/** Bind a signed reply to the outstanding request, its app scope and its selected signer. */
+export declare function validateAuthorizationResponseCorrelation(response: GenericResponse, request: GenericRequest, user: AppAuthorizationResponseUser): void;
 /**
  * Correlate against the retained request and selected/resolved user; verify the
  * envelope signature separately. An acknowledgment never authorizes later work.

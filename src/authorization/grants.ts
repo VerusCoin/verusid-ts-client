@@ -40,6 +40,12 @@ export interface SourcedAppAuthorizationRecord<
   source: AppAuthorizationCredentialSource;
 }
 
+export interface VerifiedAppAuthorizationGrant
+  extends SourcedAppAuthorizationRecord<AuthorizationCredential> {
+  /** Current storage bindings from this grant, in signed manifest order. */
+  storageIdentities: AppAuthorizationIdentity[];
+}
+
 function validateSource(source: AppAuthorizationCredentialSource): void {
   for (const address of [source.systemID, source.identityID, source.outerKey]) {
     decodeDestination(address, I_ADDR_VERSION);
@@ -201,7 +207,7 @@ export function verifyAppAuthorizationStorageState(
  */
 export async function verifyDelegatedAppAuthorization(
   options: DelegatedAppAuthorizationOptions
-): Promise<SourcedAppAuthorizationRecord<AuthorizationCredential> | undefined> {
+): Promise<VerifiedAppAuthorizationGrant | undefined> {
   // Snapshot before any callback can await or mutate caller-owned records.
   const { records, user, delegate, appID, rootSystemID, delegatorSystemID } =
     snapshotRequestValue(options);
@@ -332,6 +338,7 @@ export async function verifyDelegatedAppAuthorization(
         continue;
       }
 
+      const storageIdentities: AppAuthorizationIdentity[] = [];
       let storageValid = true;
 
       try {
@@ -376,6 +383,12 @@ export async function verifyDelegatedAppAuthorization(
             storageValid = false;
             break;
           }
+
+          // Manifest verification guarantees contiguous indices, independent of RPC order.
+          storageIdentities[binding.data.relationshipIndex] = {
+            identityID: binding.data.storageID,
+            systemID: binding.getSystemID(delegate.systemID),
+          };
         }
       } catch (error) {
         if (error instanceof UnsupportedDelegatorProfileError) throw error;
@@ -387,7 +400,7 @@ export async function verifyDelegatedAppAuthorization(
         // Wallet/control callbacks may await user interaction or RPC work.
         // Failure here rejects the entire operation, not just this candidate.
         await verifyDelegatorProfile(delegator);
-        return grant;
+        return { ...grant, storageIdentities };
       }
     }
   } catch (error) {

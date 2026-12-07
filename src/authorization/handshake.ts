@@ -38,6 +38,7 @@ import {
 } from "verus-typescript-primitives";
 import {
   AuthenticationRecipient,
+  isResponseRecipient,
   validateAuthenticationExpiry,
   validateAuthenticationRecipient,
   validateAuthenticationRequestDetails,
@@ -50,10 +51,8 @@ import { getUnixTime } from "../utils/time";
 export const APP_AUTHORIZATION_SALT_BYTES = 32;
 export const DEFAULT_APP_AUTHORIZATION_GIFT_EXPIRY_SECONDS = SECONDS_PER_DAY;
 
-// Channel derivation uses nonnegative 31-bit indices and Sapling address fields.
+// Channel derivation uses nonnegative 31-bit indices.
 const MAX_DERIVATION_INDEX = new BN(2147483647);
-const SAPLING_DIVERSIFIER_BYTES = 11;
-const SAPLING_PUBLIC_KEY_BYTES = 32;
 
 const OPERATION_ID_DOMAIN = "VerusAppAuthorizationOperation/v1\0";
 
@@ -182,16 +181,6 @@ export function validateAppAuthorizationEnvelope(
   if (!envelope.hasCreatedAt() || !envelope.hasAppOrDelegatorID()) {
     throw new Error("Authorization requires a creation time and app identity.");
   }
-}
-
-function isResponseRecipient(value: unknown): value is SaplingPaymentAddress {
-  return (
-    value instanceof SaplingPaymentAddress &&
-    Buffer.isBuffer(value.d) &&
-    value.d.length === SAPLING_DIVERSIFIER_BYTES &&
-    Buffer.isBuffer(value.pkD) &&
-    value.pkD.length === SAPLING_PUBLIC_KEY_BYTES
-  );
 }
 
 /**
@@ -389,6 +378,11 @@ function validateRequest(
     throw new Error(
       "Authorization requires valid authentication, request correlation, and expiry."
     );
+  }
+
+  // Storage discovery uses an existing grant. Bootstrap installs a new one.
+  if (authentication.returnStorageIdentities()) {
+    throw new Error("Request storage identities in a basic login after authorization.");
   }
 
   if (
@@ -591,6 +585,40 @@ export function getAppAuthorizationOperationID(
   ).toString("hex");
 }
 
+/** Bind a signed reply to the outstanding request, its app scope and its selected signer. */
+export function validateAuthorizationResponseCorrelation(
+  response: GenericResponse,
+  request: GenericRequest,
+  user: AppAuthorizationResponseUser
+): void {
+  // Bootstrap commits to the delegate signature. Basic login uses the ordinary envelope hash.
+  const requestHash = request.getRawDataSha256(hasAppAuthorizationRequest(request));
+  const delegateSystemID = request.signature!.systemID.address;
+  // Each reply acknowledges the exact signed request and identifies its selected user.
+  if (
+    !response.hasRequestHash() ||
+    !response.requestHashType?.eqn(EHashTypes.HASH_SHA256) ||
+    !response.requestHash?.equals(requestHash) ||
+    response.appOrDelegatorID!.address !== request.appOrDelegatorID!.address ||
+    response.getDelegatorSystemID(delegateSystemID) !==
+      request.getDelegatorSystemID() ||
+    response.signature!.identityID.address !== user.identityID ||
+    response.signature!.systemID.address !== user.systemID ||
+    response.isTestnet() !== request.isTestnet()
+  ) {
+    throw new Error(
+      "Authorization response does not match the outstanding request and selected user."
+    );
+  }
+
+  if (
+    response.hasRequestID() &&
+    response.requestID?.address !== request.requestID!.address
+  ) {
+    throw new Error("Authorization response request ID does not match.");
+  }
+}
+
 /** Check the outcome, bundled channel and bindings to the retained request. */
 function validateResponse(
   response: GenericResponse,
@@ -652,29 +680,7 @@ function validateResponse(
   if (channelRequired)
     validateBundledEncryptionResponse(response.details[1], appEncryption);
 
-  // Each reply acknowledges the exact signed request and identifies its selected user.
-  if (
-    !response.hasRequestHash() ||
-    !response.requestHashType?.eqn(EHashTypes.HASH_SHA256) ||
-    !response.requestHash?.equals(request.getRawDataSha256(true)) ||
-    response.appOrDelegatorID!.address !== request.appOrDelegatorID!.address ||
-    response.getDelegatorSystemID(delegateSystemID) !==
-      request.getDelegatorSystemID() ||
-    response.signature!.identityID.address !== user.identityID ||
-    response.signature!.systemID.address !== user.systemID ||
-    response.isTestnet() !== request.isTestnet()
-  ) {
-    throw new Error(
-      "Authorization response does not match the outstanding request and selected user."
-    );
-  }
-
-  if (
-    response.hasRequestID() &&
-    response.requestID?.address !== request.requestID!.address
-  ) {
-    throw new Error("Authorization response request ID does not match.");
-  }
+  validateAuthorizationResponseCorrelation(response, request, user);
 
   validateSize(
     response.toBuffer().length,

@@ -3722,10 +3722,10 @@ varuint-bitcoin@1.0.4:
   resolved "https://registry.yarnpkg.com/varuint-bitcoin/-/varuint-bitcoin-1.0.4.tgz#d812c5dae16e32f60544b6adee1d4be1307d0283"
   integrity sha512-2nW4pVicYWxOMY1u+3T3eFXw24wbFlKz+ug7hd02rozYmeFVBoC6LB7/P4E46jN9aD1ezhX01g2Uh4zrZ+9RWw==
 
-"verus-typescript-primitives@git+https://github.com/VerusCoin/verus-typescript-primitives.git", "verus-typescript-primitives@git+https://github.com/VerusCoin/verus-typescript-primitives.git#d5e3068021cfa83e3aae489403f4d63aad0c1a6c", "verus-typescript-primitives@git+https://github.com/VerusCoin/verus-typescript-primitives.git#d65941b7abb9df06eb5b3e87a4dabf223debbf74":
+"verus-typescript-primitives@git+https://github.com/VerusCoin/verus-typescript-primitives.git", "verus-typescript-primitives@git+https://github.com/VerusCoin/verus-typescript-primitives.git#4e086099d9f0ee91e198c890a06b6caff046052e", "verus-typescript-primitives@git+https://github.com/VerusCoin/verus-typescript-primitives.git#d5e3068021cfa83e3aae489403f4d63aad0c1a6c":
   version "1.0.0"
-  uid d65941b7abb9df06eb5b3e87a4dabf223debbf74
-  resolved "git+https://github.com/VerusCoin/verus-typescript-primitives.git#d65941b7abb9df06eb5b3e87a4dabf223debbf74"
+  uid "4e086099d9f0ee91e198c890a06b6caff046052e"
+  resolved "git+https://github.com/VerusCoin/verus-typescript-primitives.git#4e086099d9f0ee91e198c890a06b6caff046052e"
   dependencies:
     base64url "3.0.1"
     bech32 "2.0.0"

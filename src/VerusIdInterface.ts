@@ -37,6 +37,11 @@ import {
   VERUSPAY_VERSION_4,
   OrdinalVDXFObject,
   AuthenticationRequestOrdinalVDXFObject,
+  AUTHENTICATION_RESPONSE_VDXF_ORDINAL,
+  AuthenticationResponseDetails,
+  CompactIAddressObject,
+  AuthenticationResponseOrdinalVDXFObject,
+  RecipientConstraint,
   AppAuthorizationIdentity,
   UnsupportedDelegatorProfileError,
   IdentityUpdateRequestOrdinalVDXFObject,
@@ -133,6 +138,7 @@ import {
   validateAppAuthorizationEnvelope,
   validateAppAuthorizationRequest,
   validateAppAuthorizationResponse,
+  validateAuthorizationResponseCorrelation,
 } from "./authorization/handshake";
 import { resolveAppAuthorizationIdentities } from "./authorization/identities";
 import {
@@ -149,7 +155,12 @@ import {
   verifyDelegatedAppAuthorization,
 } from "./authorization/grants";
 import { assertAppDelegatorProfileSupportedV1 } from "./authorization/profile";
-import { validateAuthenticationExpiry } from "./requests/validation";
+import {
+  requestsStorageIdentities,
+  validateAuthenticationExpiry,
+  validateAuthenticationRecipient,
+  validateStorageIdentityRequest,
+} from "./requests/validation";
 import { SECONDS_PER_HOUR } from "./constants/time";
 
 const { createUnfundedIdentityUpdate, validateFundedCurrencyTransfer, completeFundedIdentityUpdate } = smarttxs;
@@ -159,7 +170,7 @@ const IDENTITY_SIGNATURE_TIME_TOLERANCE_SECONDS = SECONDS_PER_HOUR;
 const RESERVE_TRANSFER_DEFAULT_PER_STEP_FEE = new BN(10000, 10);
 const RESERVE_TRANSFER_DESTINATION_BYTE_DIVISOR = 128;
 
-/** Select a trusted client when the signed request places the delegator on another system. */
+/** Select a trusted client for delegator or recipient evidence on another system. */
 export type AuthorizationSystemResolver = (systemID: string) => VerusIdInterface | Promise<VerusIdInterface>;
 
 export interface VerifyDelegatedGenericRequestOptions
@@ -3140,11 +3151,12 @@ class VerusIdInterface {
 
     if (!Array.isArray(details)) return false;
 
-    // Authorization is a distinct bootstrap operation. The legacy method name
-    // must not let acceptUnsigned or unrelated detail types bypass admission.
-    if (hasAppAuthorizationRequest(request)) {
+    // Both bootstrap and storage discovery require a signed request.
+    const storageDiscovery = requestsStorageIdentities(request);
+    if (storageDiscovery || hasAppAuthorizationRequest(request)) {
       try {
-        validateAppAuthorizationRequest(request);
+        if (storageDiscovery) validateStorageIdentityRequest(request);
+        else validateAppAuthorizationRequest(request);
         return true;
       } catch {
         return false;
@@ -3220,7 +3232,7 @@ class VerusIdInterface {
 
         // A future profile must not be bypassed by an older authorization flow.
         // Inspect effective current content, not the request's signing-height CMM.
-        const source = await reads.delegatorSource(request, context.source);
+        const source = await reads.sourceForSystem(request.getDelegatorSystemID(), context.source);
         await assertAppDelegatorProfileSupportedV1(source, {
           systemID: source.systemID,
           identityID: request.appOrDelegatorID!.toIAddress(),
@@ -3262,13 +3274,32 @@ class VerusIdInterface {
     envelope: GenericRequest,
     options: VerifyDelegatedGenericRequestOptions
   ): Promise<boolean> {
+    return (await this.verifyDelegatedRequestGrant(envelope, options)) !== undefined;
+  }
+
+  /**
+   * Resolve the requested storage for a signed, encrypted login reply.
+   * An empty array identifies a verified grant with no storage bindings.
+   */
+  async getDelegatedStorageIdentities(
+    envelope: GenericRequest,
+    options: VerifyDelegatedGenericRequestOptions
+  ): Promise<AppAuthorizationIdentity[] | undefined> {
+    if (!requestsStorageIdentities(envelope)) return undefined;
+    return (await this.verifyDelegatedRequestGrant(envelope, options))?.storageIdentities;
+  }
+
+  private async verifyDelegatedRequestGrant(
+    envelope: GenericRequest,
+    options: VerifyDelegatedGenericRequestOptions
+  ) {
     const request = snapshotRequestValue(envelope);
     const retained = snapshotRequestValue(options);
     const reads = openAuthorizationReads(this, retained.resolveSystem);
 
     try {
       if (hasAppAuthorizationRequest(request) || !request.hasAppOrDelegatorID() ||
-          !VerusIdInterface.validateUnsignedGenericRequest(request)) return false;
+          !VerusIdInterface.validateUnsignedGenericRequest(request)) return undefined;
 
       const authentication = request.details.find(
         detail => detail instanceof AuthenticationRequestOrdinalVDXFObject
@@ -3283,12 +3314,28 @@ class VerusIdInterface {
         return true;
       };
 
-      if (!isUnexpired()) return false;
+      if (!isUnexpired()) return undefined;
 
       const context = await this.loadAuthorizationSignatureContext(request, retained.sigBlockTime, false, reads.rpc);
-      if (!context) return false;
+      if (!context) return undefined;
 
-      const delegatorSource = await reads.delegatorSource(request, context.source);
+      const delegatorSource = await reads.sourceForSystem(request.getDelegatorSystemID(), context.source);
+      if (authentication?.data.returnStorageIdentities()) {
+        // Only a signed parent constraint requires reading the selected user's revision.
+        let parentID: string | undefined;
+        const requiresParent = authentication.data.recipientConstraints?.some(
+          constraint => constraint.type === RecipientConstraint.REQUIRED_PARENT
+        );
+        if (requiresParent) {
+          const userSource = retained.user.systemID === delegatorSource.systemID
+            ? delegatorSource
+            : await reads.sourceForSystem(retained.user.systemID, context.source);
+          parentID = (await loadIdentityRevision(userSource, retained.user)).identity.parent;
+        }
+
+        validateAuthenticationRecipient(authentication.data, { ...retained.user, parentID });
+      }
+
       const appID = request.appOrDelegatorID!.toIAddress();
       const grant = await verifyDelegatedAppAuthorization({
         ...retained,
@@ -3327,16 +3374,17 @@ class VerusIdInterface {
         },
       });
 
-      if (grant == null || !envelope.toBuffer().equals(request.toBuffer())) return false;
+      if (grant == null || !envelope.toBuffer().equals(request.toBuffer())) return undefined;
       await reads.assertCurrent();
 
-      return isUnexpired() && reads.connectionsCurrent() && envelope.toBuffer().equals(request.toBuffer()) &&
+      const current = isUnexpired() && reads.connectionsCurrent() && envelope.toBuffer().equals(request.toBuffer()) &&
         options.user.identityID === retained.user.identityID &&
         options.user.systemID === retained.user.systemID &&
         options.rootSystemID === retained.rootSystemID;
+      return current ? grant : undefined;
     } catch (error) {
       if (error instanceof UnsupportedDelegatorProfileError) throw error;
-      return false;
+      return undefined;
     } finally {
       reads.close();
     }
@@ -3356,6 +3404,79 @@ class VerusIdInterface {
     sigBlockTime?: number,
     decryptDetails?: (descriptor: DataDescriptor) => Buffer | Promise<Buffer>
   ): Promise<boolean> {
+    return (await this.readVerifiedAuthorizationResponse(
+      response, request, user, sigBlockTime, decryptDetails, validateAppAuthorizationResponse
+    )) !== undefined;
+  }
+
+  /**
+   * Read a storage list from the wallet's signed, encrypted basic-login reply.
+   * Pass the retained request and its decryptor. If the wallet selects the user,
+   * omit the expected user and the verified signer must meet the login constraints.
+   * An empty list is a valid answer. An invalid or missing answer yields undefined.
+   */
+  async verifyAuthenticationStorageResponse(
+    response: GenericResponse,
+    request: GenericRequest,
+    decryptDetails: (descriptor: DataDescriptor) => Buffer | Promise<Buffer>,
+    user?: AppAuthorizationResponseUser,
+    sigBlockTime?: number
+  ): Promise<AppAuthorizationIdentity[] | undefined> {
+    try {
+      const authentication = validateStorageIdentityRequest(request);
+      validateAppAuthorizationEnvelope(response, true, true);
+
+      if (!response.detailsAreEncrypted() || !response.hasRequestID() ||
+          response.createdAt!.lt(request.createdAt!) ||
+          response.createdAt!.gte(authentication.expiryTime!)) return undefined;
+
+      const expectedUser = user ?? {
+        identityID: response.signature!.identityID.address,
+        systemID: response.signature!.systemID.address,
+      };
+
+      // A descriptor carrying its own decryption keys exposes the storage list.
+      const descriptor = (response.details[0] as DataDescriptorOrdinalVDXFObject).data;
+      if (descriptor.ivk?.length || descriptor.ssk?.length) return undefined;
+
+      validateAuthorizationResponseCorrelation(response, request, expectedUser);
+
+      return await this.readVerifiedAuthorizationResponse(
+        response, request, expectedUser, sigBlockTime, decryptDetails,
+        (reply, original, signer) => {
+          const login = validateStorageIdentityRequest(original);
+          validateAuthenticationRecipient(login, signer);
+          validateAppAuthorizationEnvelope(reply);
+
+          // The authenticated plaintext must be the one correlated storage list.
+          const detail = reply.details[0];
+          if (reply.details.length !== 1 || !(detail instanceof AuthenticationResponseOrdinalVDXFObject) ||
+              !detail.type.eq(AUTHENTICATION_RESPONSE_VDXF_ORDINAL)) return undefined;
+
+          const data = detail.data;
+          const flags = AuthenticationResponseDetails.FLAG_HAS_REQUEST_ID.or(
+            AuthenticationResponseDetails.FLAG_HAS_STORAGE_IDENTITIES
+          );
+          if (!data.flags?.eq(flags)) return undefined;
+
+          CompactIAddressObject.validateCompactIdentityAddress(data.requestID!);
+          return data.requestID!.address === original.requestID!.address ? data.storageIdentities : undefined;
+        }
+      );
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Verify the signed ciphertext and read its detached details under the signer's current authority. */
+  private async readVerifiedAuthorizationResponse<T>(
+    response: GenericResponse,
+    request: GenericRequest,
+    user: AppAuthorizationResponseUser,
+    sigBlockTime: number | undefined,
+    decryptDetails: ((descriptor: DataDescriptor) => Buffer | Promise<Buffer>) | undefined,
+    read: (response: GenericResponse, request: GenericRequest, user: AppAuthorizationResponseUser) => T
+  ): Promise<T | undefined> {
     const retainedResponse = snapshotRequestValue(response);
     const retainedRequest = snapshotRequestValue(request);
     const retainedUser = snapshotRequestValue(user);
@@ -3365,17 +3486,17 @@ class VerusIdInterface {
     try {
       const encrypted = retainedResponse.detailsAreEncrypted();
       // A signed recipient is a confidentiality requirement, not a suggestion.
-      if (retainedRequest.hasEncryptResponseToAddress() && !encrypted) return false;
-      if (encrypted && typeof decryptDetails !== "function") return false;
+      if (retainedRequest.hasEncryptResponseToAddress() && !encrypted) return undefined;
+      if (encrypted && typeof decryptDetails !== "function") return undefined;
 
       const context = await this.loadAuthorizationSignatureContext(
         retainedResponse, sigBlockTime, encrypted
       );
-      if (!context) return false;
+      if (!context) return undefined;
 
       // Do not invoke private decryption for a response from an unexpected user.
       if (context.delegate.identityID !== retainedUser.identityID ||
-          context.delegate.systemID !== retainedUser.systemID) return false;
+          context.delegate.systemID !== retainedUser.systemID) return undefined;
 
       let readableResponse = retainedResponse;
       let currentIdentity = context.currentIdentity;
@@ -3389,7 +3510,7 @@ class VerusIdInterface {
         // Authenticated encryption adds overhead. Bound parsing by the original
         // ciphertext rather than trusting an arbitrarily large callback result.
         if (!Buffer.isBuffer(decryptedBytes) || !decryptedBytes.length ||
-            decryptedBytes.length > descriptor.objectdata.length) return false;
+            decryptedBytes.length > descriptor.objectdata.length) return undefined;
 
         // Parsed buffers may share slices; detach before the later authority RPC.
         const plaintext = Buffer.from(decryptedBytes);
@@ -3403,7 +3524,7 @@ class VerusIdInterface {
             !decoded.dataDescriptor.isValid() ||
             !decoded.dataDescriptor.flags.eq(decoded.dataDescriptor.calcFlags()) ||
             decoded.dataDescriptor.hasEncryptedData() ||
-            !decoded.toBuffer().equals(plaintext)) return false;
+            !decoded.toBuffer().equals(plaintext)) return undefined;
 
         const details = decoded.dataDescriptor.objectdata;
         readableResponse = snapshotRequestValue(retainedResponse);
@@ -3414,18 +3535,18 @@ class VerusIdInterface {
         // Keep the authenticated metadata and MULTI_DETAILS flag. The signature
         // belongs to retainedResponse; never verify it against this plaintext view.
         if (readableResponse.setDetailsFromBuffer(details) !== details.length ||
-            !readableResponse.getDetailsBuffer().equals(details)) return false;
+            !readableResponse.getDetailsBuffer().equals(details)) return undefined;
 
         // Decryption may await wallet work. Refresh U's authority and parent
         // before accepting, still checking signers against the signed ciphertext.
         currentIdentity = await loadIdentityRevision(context.source, context.delegate);
         if (!inspectAuthorizationSigners(
           retainedResponse, context.signedIdentity, currentIdentity
-        ).valid) return false;
+        ).valid) return undefined;
       }
 
       // Parent constraints use RPC state rather than a caller-supplied label.
-      validateAppAuthorizationResponse(readableResponse, retainedRequest, {
+      const result = read(readableResponse, retainedRequest, {
         ...retainedUser,
         parentID: currentIdentity.identity.parent,
       });
@@ -3434,12 +3555,16 @@ class VerusIdInterface {
       // cannot disappear through the descriptor codec's flag normalization.
       validateAppAuthorizationEnvelope(response, true, encrypted);
 
-      return this.interface === rpc && rpc.chain === configuredChain &&
-        response.toBuffer().equals(retainedResponse.toBuffer()) &&
-        request.toBuffer().equals(retainedRequest.toBuffer()) &&
-        user.identityID === retainedUser.identityID && user.systemID === retainedUser.systemID;
+      if (this.interface !== rpc || rpc.chain !== configuredChain ||
+          !response.toBuffer().equals(retainedResponse.toBuffer()) ||
+          !request.toBuffer().equals(retainedRequest.toBuffer()) ||
+          user.identityID !== retainedUser.identityID || user.systemID !== retainedUser.systemID) {
+        return undefined;
+      }
+
+      return result;
     } catch {
-      return false;
+      return undefined;
     }
   }
 
@@ -3469,19 +3594,19 @@ function openAuthorizationReads(client: VerusIdInterface, resolveSystem?: Author
 
   return {
     rpc: open(client),
-    async delegatorSource(request: GenericRequest, delegate: { rpc: RegistrationRpc; systemID: string }) {
-      const systemID = request.getDelegatorSystemID();
+    async sourceForSystem(systemID: string, delegate: { rpc: RegistrationRpc; systemID: string }) {
       if (systemID === delegate.systemID) return delegate;
-      if (!resolveSystem) throw new Error("A client for the delegator system is required.");
+      if (!resolveSystem) throw new Error("A client for the requested identity system is required.");
 
-      // The profile lookup checks the remote tip. Check the signing RPC's actual chain as well.
+      // Check both actual chains. Profile checks share the same scoped tip reads.
       const [remote, tip] = await Promise.all([resolveSystem(systemID), delegate.rpc.getInfo()]);
       if (tip.error || tip.result?.chainid !== delegate.systemID) {
         throw new Error("The signing RPC does not match the delegate system.");
       }
       const rpc = open(remote);
-      if (await remote.getChainId() !== systemID) {
-        throw new Error("The selected RPC does not match the delegator system.");
+      const [configuredSystem, remoteTip] = await Promise.all([remote.getChainId(), rpc.getInfo()]);
+      if (configuredSystem !== systemID || remoteTip.error || remoteTip.result?.chainid !== systemID) {
+        throw new Error("The selected RPC does not match the requested identity system.");
       }
       return { rpc, systemID };
     },
