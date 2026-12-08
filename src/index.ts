@@ -95,4 +95,7 @@ export {
 export type { IdentityLockContext } from "./identity/identityLocks";
 
 export { createAuthorizationReadScope } from "./authorization/readScope";
-export type { AuthorizationReadScope } from "./authorization/readScope";
+export type {
+  AuthorizationReadScope,
+  AuthorizationReadScopeOptions,
+} from "./authorization/readScope";

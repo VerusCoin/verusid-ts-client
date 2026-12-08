@@ -34,4 +34,4 @@ export { MAX_LOCAL_IDENTITY_UPLOAD_BYTES, MAX_LOCAL_IDENTITY_UPLOAD_OUTPUT_BYTES
 export { MAX_IDENTITY_UPDATE_TRANSACTION_BYTES, MAX_IDENTITY_UPDATE_EXPIRY_DELTA, MIN_IDENTITY_UPDATE_EXPIRY_DELTA, } from "./identity/updateLimits";
 export type { IdentityLockContext } from "./identity/identityLocks";
 export { createAuthorizationReadScope } from "./authorization/readScope";
-export type { AuthorizationReadScope } from "./authorization/readScope";
+export type { AuthorizationReadScope, AuthorizationReadScopeOptions, } from "./authorization/readScope";

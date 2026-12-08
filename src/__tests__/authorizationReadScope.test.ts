@@ -312,3 +312,39 @@ test("an already unconfirmed transaction is not retained as accepted authority",
     f.commands.filter((command) => command === "getrawtransaction")
   ).toHaveLength(1);
 });
+
+test.each([undefined, {}, { displayOnly: false }])(
+  "rechecks observed reads by default (options=%j)",
+  async (options) => {
+    const f = fixture();
+    const scope = createAuthorizationReadScope(f.rpc, options);
+    await Promise.all([scope.rpc.getIdentity(IDENTITY), scope.rpc.getInfo()]);
+    expect(f.count()).toEqual({ rpc: 2, http: 1 });
+    await scope.assertCurrent();
+    expect(f.count()).toEqual({ rpc: 4, http: 2 });
+  }
+);
+
+test("a display-only scope shares reads and closes without a final reread", async () => {
+  const f = fixture();
+  const scope = createAuthorizationReadScope(f.rpc, { displayOnly: true });
+  // Nested helpers join the owner's phase and inherit its mode.
+  expect(createAuthorizationReadScope(scope.rpc)).toBe(scope);
+  const [first, second] = await Promise.all([
+    scope.rpc.getIdentity(IDENTITY),
+    scope.rpc.getIdentity(IDENTITY),
+    scope.rpc.getInfo(),
+    scope.rpc.request(new HistoryRequest()),
+    scope.rpc.request(new HistoryRequest()),
+  ]);
+  first.result.identity.name = "consumer mutation";
+  expect(second.result.identity.name).toBe("scope");
+  await scope.rpc.getIdentity(IDENTITY);
+  expect(f.count()).toEqual({ rpc: 3, http: 2 });
+  // A change that a default scope would reject is not reread here.
+  f.state.revision.txid = "12".repeat(32);
+  await expect(scope.assertCurrent()).resolves.toBeUndefined();
+  expect(f.count()).toEqual({ rpc: 3, http: 2 });
+  expect(() => scope.rpc.getIdentity(IDENTITY)).toThrow(/closed/);
+  await expect(scope.assertCurrent()).rejects.toThrow(/closed/);
+});

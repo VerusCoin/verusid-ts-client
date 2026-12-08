@@ -21,6 +21,17 @@ type PendingRead = {
   reject: (error: unknown) => void;
 };
 
+/** Options chosen by the owner that creates a read phase. */
+export interface AuthorizationReadScopeOptions {
+  /**
+   * Display-only phase: assertCurrent closes the scope without the final
+   * reread, so it makes no network requests. Reads are still shared and
+   * batched. Results MUST NOT be used to sign, broadcast or release secrets;
+   * such actions need a fresh default scope. Defaults to false.
+   */
+  displayOnly?: boolean;
+}
+
 /** A short-lived read phase; finalize it before using its authorization result. */
 export interface AuthorizationReadScope<
   T extends RegistrationRpc = RegistrationRpc
@@ -28,7 +39,10 @@ export interface AuthorizationReadScope<
   /** Pass this proxy to helpers that participate in the same read phase. */
   rpc: T;
 
-  /** Recheck registered RPC evidence once, then close this phase. */
+  /**
+   * Recheck registered RPC evidence once, then close this phase. A displayOnly
+   * scope skips the recheck and only closes.
+   */
   assertCurrent: () => Promise<void>;
 
   /** Discard a failed/cancelled phase without making more network requests. */
@@ -169,14 +183,19 @@ function evidenceUnchanged(
  *
  * Registered historical identity and history responses are rechecked too.
  * A lookup height alone does not make a result immutable across reorganizations.
+ *
+ * Options apply only when this call creates the scope. Passing an existing
+ * scope's proxy returns that scope with its owner's options unchanged.
  */
 export function createAuthorizationReadScope<T extends RegistrationRpc>(
-  rpc: T
+  rpc: T,
+  options: AuthorizationReadScopeOptions = {}
 ): AuthorizationReadScope<T> {
   const existing = scopes.get(rpc);
 
   if (existing) return existing as AuthorizationReadScope<T>;
 
+  const displayOnly = options.displayOnly === true;
   const chain = rpc.chain;
   const endpoint = rpc.instance?.defaults?.baseURL;
 
@@ -419,6 +438,9 @@ export function createAuthorizationReadScope<T extends RegistrationRpc>(
     async assertCurrent() {
       try {
         assertOpen();
+
+        // Display-only results are never acted on, so skip the final reread.
+        if (displayOnly) return;
 
         // Freeze the read set, then wait for pending responses to register their
         // observations before assembling the final verification batch.
