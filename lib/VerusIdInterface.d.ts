@@ -14,6 +14,14 @@ import { AppAuthorizationResponseUser } from "./authorization/handshake";
 import { DelegatedAppAuthorizationOptions } from "./authorization/grants";
 /** Select a trusted client for delegator or recipient evidence on another system. */
 export type AuthorizationSystemResolver = (systemID: string) => VerusIdInterface | Promise<VerusIdInterface>;
+export interface VerifyGenericRequestOptions {
+    /**
+     * Disable only when answering an app authorization request that was already
+     * admitted and whose grant has since confirmed: the deadline is waived, while
+     * the signature, signers and app policy are still verified. Default true.
+     */
+    checkExpiry?: boolean;
+}
 export interface VerifyDelegatedGenericRequestOptions extends Omit<DelegatedAppAuthorizationOptions, "delegate" | "appID" | "delegatorSystemID" | "verifyAuthority" | "verifyDelegatorProfile"> {
     resolveSystem?: AuthorizationSystemResolver;
     /** Required for request types without a signed authentication expiry. */
@@ -282,12 +290,12 @@ declare class VerusIdInterface {
     createGenericResponse: (params: GenericResponseInterface, primaryAddrWif?: string, getIdentityResult?: GetIdentityResponse["result"], currentHeight?: number) => Promise<GenericResponse>;
     signGenericRequest: (request: GenericRequest, primaryAddrWif: string, getIdentityResult?: GetIdentityResponse["result"], currentHeight?: number) => Promise<GenericRequest>;
     signGenericResponse: (request: GenericResponse, primaryAddrWif: string, getIdentityResult?: GetIdentityResponse["result"], currentHeight?: number) => Promise<GenericResponse>;
-    static validateUnsignedGenericRequest(request: GenericRequest): boolean;
+    static validateUnsignedGenericRequest(request: GenericRequest, options?: VerifyGenericRequestOptions): boolean;
     /**
      * Verify request admission; authorization bootstrap also checks current app
      * policy and throws UnsupportedDelegatorProfileError for a reserved profile.
      */
-    verifyGenericRequest: (envelope: GenericRequest, getIdentityResult?: GetIdentityResponse["result"], chainIAddr?: string, sigBlockTime?: number, acceptUnsigned?: boolean, resolveSystem?: AuthorizationSystemResolver) => Promise<boolean>;
+    verifyGenericRequest: (envelope: GenericRequest, getIdentityResult?: GetIdentityResponse["result"], chainIAddr?: string, sigBlockTime?: number, acceptUnsigned?: boolean, resolveSystem?: AuthorizationSystemResolver, options?: VerifyGenericRequestOptions) => Promise<boolean>;
     /**
      * Shared admission for any delegated handler. Supply a complete effective
      * credential view and current wallet-control checks, then retain the handler's

@@ -287,6 +287,23 @@ describe("authorization admission through VerusIdInterface", () => {
     ).toBe(false);
   });
 
+  test("checkExpiry false waives only the deadline of an admitted request", async () => {
+    const f = fixture();
+    const envelope = await request(f.client, f.signed);
+    const late = { checkExpiry: false };
+    const verify = (options?: { checkExpiry?: boolean }) =>
+      f.client.verifyGenericRequest(envelope, undefined, undefined, undefined, false, undefined, options);
+
+    (Date.now as jest.Mock).mockReturnValue((NOW + 3600) * 1000);
+    expect(await verify()).toBe(false);
+    expect(await verify({ checkExpiry: true })).toBe(false);
+    expect(await verify(late)).toBe(true);
+
+    // The signature and current delegate authority are still enforced.
+    f.current.identity.primaryaddresses = [NEW_KEY.getAddress()];
+    expect(await verify(late)).toBe(false);
+  });
+
   test("cannot use acceptUnsigned for bootstrap, while preserving other unsigned requests", async () => {
     const f = fixture();
     const envelope = await request(f.client, f.signed);

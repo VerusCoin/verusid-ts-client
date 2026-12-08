@@ -173,6 +173,18 @@ const RESERVE_TRANSFER_DESTINATION_BYTE_DIVISOR = 128;
 /** Select a trusted client for delegator or recipient evidence on another system. */
 export type AuthorizationSystemResolver = (systemID: string) => VerusIdInterface | Promise<VerusIdInterface>;
 
+export interface VerifyGenericRequestOptions {
+  /**
+   * Disable only when answering an app authorization request that was already
+   * admitted and whose grant has since confirmed: the deadline is waived, while
+   * the signature, signers and app policy are still verified. Default true.
+   */
+  checkExpiry?: boolean;
+}
+
+const authorizationExpiryOptions = (options: VerifyGenericRequestOptions) =>
+  options.checkExpiry === false ? { checkExpiry: false } : {};
+
 export interface VerifyDelegatedGenericRequestOptions
   extends Omit<DelegatedAppAuthorizationOptions, "delegate" | "appID" | "delegatorSystemID" | "verifyAuthority" | "verifyDelegatorProfile"> {
   resolveSystem?: AuthorizationSystemResolver;
@@ -3146,7 +3158,10 @@ class VerusIdInterface {
   signGenericRequest = this.signGenericEnvelope<GenericRequest>;
   signGenericResponse = this.signGenericEnvelope<GenericResponse>;
 
-  static validateUnsignedGenericRequest(request: GenericRequest) {
+  static validateUnsignedGenericRequest(
+    request: GenericRequest,
+    options: VerifyGenericRequestOptions = {}
+  ) {
     const details = request.details;
 
     if (!Array.isArray(details)) return false;
@@ -3156,7 +3171,7 @@ class VerusIdInterface {
     if (storageDiscovery || hasAppAuthorizationRequest(request)) {
       try {
         if (storageDiscovery) validateStorageIdentityRequest(request);
-        else validateAppAuthorizationRequest(request);
+        else validateAppAuthorizationRequest(request, authorizationExpiryOptions(options));
         return true;
       } catch {
         return false;
@@ -3217,9 +3232,11 @@ class VerusIdInterface {
     chainIAddr?: string,
     sigBlockTime?: number,
     acceptUnsigned = false,
-    resolveSystem?: AuthorizationSystemResolver
+    resolveSystem?: AuthorizationSystemResolver,
+    options: VerifyGenericRequestOptions = {}
   ): Promise<boolean> => {
-    if (!VerusIdInterface.validateUnsignedGenericRequest(envelope)) return false;
+    if (!VerusIdInterface.validateUnsignedGenericRequest(envelope, options)) return false;
+    const expiryOptions = authorizationExpiryOptions(options);
 
     if (hasAppAuthorizationRequest(envelope)) {
       const request = snapshotRequestValue(envelope);
@@ -3237,10 +3254,10 @@ class VerusIdInterface {
           systemID: source.systemID,
           identityID: request.appOrDelegatorID!.toIAddress(),
         });
-        validateAppAuthorizationRequest(request);
+        validateAppAuthorizationRequest(request, expiryOptions);
         if (!envelope.toBuffer().equals(request.toBuffer())) return false;
         await reads.assertCurrent();
-        validateAppAuthorizationRequest(request);
+        validateAppAuthorizationRequest(request, expiryOptions);
 
         return reads.connectionsCurrent() && envelope.toBuffer().equals(request.toBuffer());
       } catch (error) {

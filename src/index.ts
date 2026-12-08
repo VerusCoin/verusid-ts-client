@@ -11,7 +11,11 @@ export type {
   IdentityUpdatesTransactionResult,
   IdentityUpdateTransactionResult
 } from "./VerusIdInterface";
-export type { AuthorizationSystemResolver, VerifyDelegatedGenericRequestOptions } from "./VerusIdInterface";
+export type {
+  AuthorizationSystemResolver,
+  VerifyDelegatedGenericRequestOptions,
+  VerifyGenericRequestOptions,
+} from "./VerusIdInterface";
 export * from "./authorization/handshake";
 export * from "./authorization/authority";
 export * from "./authorization/grants";
