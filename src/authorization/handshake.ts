@@ -210,7 +210,7 @@ function validateBundledEncryption(
     "flags",
     "encryptResponseToAddress",
     "derivationNumber",
-    "derivationID",
+    "secondaryDerivationID",
     "secondaryDerivationNumber",
     "requestID",
   ]);
@@ -219,7 +219,7 @@ function validateBundledEncryption(
   const supportedFlags = AppEncryptionRequestDetails.FLAG_HAS_REQUEST_ID.or(
     AppEncryptionRequestDetails.FLAG_HAS_ENCRYPT_RESPONSE_TO_ADDRESS
   )
-    .or(AppEncryptionRequestDetails.FLAG_HAS_DERIVATION_ID)
+    .or(AppEncryptionRequestDetails.FLAG_HAS_SECONDARY_DERIVATION_ID)
     .or(AppEncryptionRequestDetails.FLAG_RETURN_ESK);
 
   if (
@@ -232,15 +232,15 @@ function validateBundledEncryption(
     !details.hasRequestID() ||
     !details.requestID ||
     details.requestID.address !== request.requestID!.address ||
-    details.hasDerivationID() !== (details.derivationID != null)
+    details.hasSecondaryDerivationID() !== (details.secondaryDerivationID != null)
   ) {
     throw new Error("Invalid bundled encryption flags or request correlation.");
   }
 
   CompactIAddressObject.validateCompactIdentityAddress(details.requestID);
 
-  if (details.derivationID)
-    CompactIAddressObject.validateCompactIdentityAddress(details.derivationID);
+  if (details.secondaryDerivationID)
+    CompactIAddressObject.validateCompactIdentityAddress(details.secondaryDerivationID);
 
   // A secondary index is meaningful only when an additional identity scope is
   // present. Both indices must fit the supported derivation range.
@@ -254,7 +254,7 @@ function validateBundledEncryption(
       );
   }
 
-  if (!details.derivationID && !details.secondaryDerivationNumber.isZero())
+  if (!details.secondaryDerivationID && !details.secondaryDerivationNumber.isZero())
     throw new Error(
       "A secondary derivation index requires a derivation identity."
     );

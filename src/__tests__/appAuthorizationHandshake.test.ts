@@ -685,7 +685,7 @@ test("explicit channel settings customize the same authorization flow", () => {
     requestID: CompactIAddressObject.fromAddress(address(7)),
     encryptResponseToAddress: recipient,
     derivationNumber: new BN(7),
-    derivationID: CompactIAddressObject.fromAddress(address(8)),
+    secondaryDerivationID: CompactIAddressObject.fromAddress(address(8)),
     secondaryDerivationNumber: new BN(3),
   });
   const request = makeRequest({
