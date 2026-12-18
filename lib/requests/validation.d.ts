@@ -6,6 +6,8 @@ export interface AuthenticationRecipient {
     systemID: string;
     parentID?: string;
 }
+/** A wallet reviews each invoice separately, so bound how many one request may carry. */
+export declare const MAX_REQUEST_INVOICES = 5;
 /** Validate authentication fields without requiring optional correlation or expiry fields. */
 export declare function validateAuthenticationRequestDetails(authentication: AuthenticationRequestDetails): void;
 /** Recognize the request bit even when the ordinal's class and wire type disagree. */

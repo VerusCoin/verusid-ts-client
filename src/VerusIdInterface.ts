@@ -156,6 +156,7 @@ import {
 } from "./authorization/grants";
 import { assertAppDelegatorProfileSupportedV1 } from "./authorization/profile";
 import {
+  MAX_REQUEST_INVOICES,
   requestsStorageIdentities,
   validateAuthenticationExpiry,
   validateAuthenticationRecipient,
@@ -3179,7 +3180,9 @@ class VerusIdInterface {
     }
 
     let authIndex = -1;
-    let specialIndex = -1;
+    let invoiceIndex = -1;
+    let invoiceCount = 0;
+    let identityUpdateIndex = -1;
     let provisioningIndex = -1;
     let appEncryptIndex = -1;
     let walletBackupIndex = -1;
@@ -3207,15 +3210,23 @@ class VerusIdInterface {
         walletBackupIndex = i;
       }
 
-      if (detail instanceof VerusPayInvoiceDetailsOrdinalVDXFObject || detail instanceof IdentityUpdateRequestOrdinalVDXFObject) {
-        if (specialIndex !== -1) return false;
-        specialIndex = i;
+      if (detail instanceof VerusPayInvoiceDetailsOrdinalVDXFObject) {
+        if (invoiceIndex === -1) invoiceIndex = i;
+        invoiceCount++;
+      }
+
+      if (detail instanceof IdentityUpdateRequestOrdinalVDXFObject) {
+        if (identityUpdateIndex !== -1) return false;
+        identityUpdateIndex = i;
       }
     }
 
     if (walletBackupIndex !== -1 && walletBackupIndex !== 0) return false;
     if (authIndex !== -1 && authIndex !== (walletBackupIndex === 0 ? 1 : 0)) return false;
-    if (specialIndex !== -1 && specialIndex !== details.length - 1) return false;
+    if (invoiceCount > MAX_REQUEST_INVOICES) return false;
+    // Invoices or an identity update end the request, so the two cannot be combined.
+    if (invoiceIndex !== -1 && invoiceIndex !== details.length - invoiceCount) return false;
+    if (identityUpdateIndex !== -1 && identityUpdateIndex !== details.length - 1) return false;
     if (provisioningIndex !== -1 && (authIndex === -1 || provisioningIndex < authIndex)) return false;
     if (appEncryptIndex !== -1 && (authIndex === -1 || appEncryptIndex < authIndex)) return false;
 
