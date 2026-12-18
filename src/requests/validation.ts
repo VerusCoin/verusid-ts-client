@@ -26,6 +26,9 @@ export interface AuthenticationRecipient {
   parentID?: string;
 }
 
+/** A wallet reviews each invoice separately, so bound how many one request may carry. */
+export const MAX_REQUEST_INVOICES = 5;
+
 const RECIPIENT_CONSTRAINT_FIELDS = new Map<
   number,
   keyof AuthenticationRecipient
